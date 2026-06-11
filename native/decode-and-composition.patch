@@ -1,0 +1,591 @@
+--- a/engine/third_party/stb/stb_image_write.h
++++ b/engine/third_party/stb/stb_image_write.h
+@@ -1476,7 +1476,7 @@
+    }
+ 
+    quality = quality ? quality : 90;
+-   subsample = quality <= 90 ? 1 : 0;
++   subsample = comp != 1 && quality <= 90 ? 1 : 0;
+    quality = quality < 1 ? 1 : quality > 100 ? 100 : quality;
+    quality = quality < 50 ? 5000 / quality : 200 - quality * 2;
+ 
+@@ -1504,7 +1504,11 @@
+       s->func(s->context, (void*)YTable, sizeof(YTable));
+       stbiw__putc(s, 1);
+       s->func(s->context, UVTable, sizeof(UVTable));
+-      s->func(s->context, (void*)head1, sizeof(head1));
++      if (comp == 1) {
++         const unsigned char mono[] = {0xFF,0xC0,0,11,8,(unsigned char)(height>>8),STBIW_UCHAR(height),
++            (unsigned char)(width>>8),STBIW_UCHAR(width),1,1,0x11,0,0xFF,0xC4,0x01,0xA2,0};
++         s->func(s->context,(void*)mono,sizeof(mono));
++      } else s->func(s->context, (void*)head1, sizeof(head1));
+       s->func(s->context, (void*)(std_dc_luminance_nrcodes+1), sizeof(std_dc_luminance_nrcodes)-1);
+       s->func(s->context, (void*)std_dc_luminance_values, sizeof(std_dc_luminance_values));
+       stbiw__putc(s, 0x10); // HTYACinfo
+@@ -1516,7 +1520,10 @@
+       stbiw__putc(s, 0x11); // HTUACinfo
+       s->func(s->context, (void*)(std_ac_chrominance_nrcodes+1), sizeof(std_ac_chrominance_nrcodes)-1);
+       s->func(s->context, (void*)std_ac_chrominance_values, sizeof(std_ac_chrominance_values));
+-      s->func(s->context, (void*)head2, sizeof(head2));
++      if (comp == 1) {
++         const unsigned char scan[] = {0xFF,0xDA,0,8,1,1,0,0,0x3F,0};
++         s->func(s->context,(void*)scan,sizeof(scan));
++      } else s->func(s->context, (void*)head2, sizeof(head2));
+    }
+ 
+    // Encode 8x8 macroblocks
+@@ -1587,6 +1594,7 @@
+                }
+ 
+                DCY = stbiw__jpg_processDU(s, &bitBuf, &bitCnt, Y, 8, fdtbl_Y,  DCY, YDC_HT, YAC_HT);
++               if (comp == 1) continue;
+                DCU = stbiw__jpg_processDU(s, &bitBuf, &bitCnt, U, 8, fdtbl_UV, DCU, UVDC_HT, UVAC_HT);
+                DCV = stbiw__jpg_processDU(s, &bitBuf, &bitCnt, V, 8, fdtbl_UV, DCV, UVDC_HT, UVAC_HT);
+             }
+--- a/engine/host/tiff_ifd.cpp
++++ b/engine/host/tiff_ifd.cpp
+@@ -140,6 +140,9 @@
+     if (!tiff.number(root, 0x8769, exif_at)) return;
+     TiffBytes::Ifd exif;
+     if (!tiff.read_ifd(uint32_t(exif_at), exif)) return;
++    if (tiff.number(exif, 0x8822, v)) meta.exposure_program = int(v);
++    if (tiff.number(exif, 0x9207, v)) meta.metering_mode = int(v);
++    if (tiff.number(exif, 0x9204, v)) meta.exposure_bias_ev = v;
+     if (tiff.number(exif, 0x829A, v) && v > 0) meta.shutter_s = v;
+     if (tiff.number(exif, 0x829D, v) && v > 0) meta.aperture = v;
+     if (tiff.number(exif, 0x8827, v) && v > 0) meta.iso = v;
+--- a/engine/host/main.cpp
++++ b/engine/host/main.cpp
+@@ -137,6 +137,7 @@
+ struct Session {
+     bool product_defaults = false;
+     double pair_spacing = 0;
++    int gate_turns = 0;
+     bool pair_swapped = false;
+     bool pair_turned = false;
+     Json pair_layers = Json::object();
+@@ -227,6 +228,9 @@
+     if (!m.model.empty()) j.set("model", str(m.model));
+     if (!m.lens.empty()) j.set("lens", str(m.lens));
+     if (m.iso) j.set("iso", number(*m.iso));
++    if (m.exposure_program) j.set("exposure_program",number(*m.exposure_program));
++    if (m.metering_mode) j.set("metering_mode",number(*m.metering_mode));
++    if (m.exposure_bias_ev) j.set("exposure_bias_ev",number(*m.exposure_bias_ev));
+     if (m.shutter_s) j.set("shutter_s", number(*m.shutter_s));
+     if (m.aperture) j.set("aperture", number(*m.aperture));
+     if (m.focal_mm) j.set("focal_mm", number(*m.focal_mm));
+@@ -471,16 +475,20 @@
+ struct PairPlacement {
+     double scale = 1, x = 0, y = 0;
+     int turns = 0;
++    bool flipped = false, hidden = false;
+ };
+ struct HostDecode : DecodeOptions {
+     PairPlacement first_placement, second_placement;
+-    bool pair_layout = false, pair_turned = false;
++    bool pair_layout = false, pair_turned = false, double_layout = false;
+     bool lens_correction = false;
+     LensChoice lens;
+     // A film edge's gate (SpektraLab 2's `HostCut`): the engine takes the frame it is handed as the gate,
+     // so the picture is cut to the gate's shape first -- the largest cut about the middle, in the
+     // picture's own orientation. The long side over the short; 0: no cut.
+     double cut_aspect = 0;
++    Json framing, gate_photo;
++    double gate_ratio = 0;
++    int gate_turns = 0;
+     // A half-frame pair (SpektraLab 2's `PairDevelop`): the second picture, laid beside this one on one
+     // piece of 135 film (two 18 x 24 frames and the 1 mm between them). Empty: no pair.
+     std::string pair_second;
+@@ -488,6 +496,9 @@
+     double first_ev = 0, second_ev = 0, spacing_mm = 1;
+     std::string first_meter, second_meter;
+     DecodeOptions second_decode;
++    LensChoice second_lens;
++    bool second_lens_correction = false;
++    Json first_cut, second_cut;
+     bool pair_swap = false;   // the second picture first along the film
+     // A double exposure (SpektraLab 2's `DoubleDevelop`, RFC-048): a second picture's light added over the
+     // whole frame. `double_balance` is its share of the light (Balance, 0.1-0.9). Empty: none.
+@@ -620,6 +631,36 @@
+     return x;
+ }
+ 
++HostDecode decode_options(const Json& decode);
++
++void read_composition(const Json& pr, HostDecode& options) {
++    options.first_placement = pair_layout::read(pr.at("first_placement"));
++    options.second_placement = pair_layout::read(pr.at("second_placement"));
++    const double global = optional_number(pr, "whole_ev", 0, -8, 8, "whole exposure");
++    options.first_ev = global + optional_number(pr, "first_ev", 0, -5, 5, "first exposure");
++    options.second_ev = global + optional_number(pr, "second_ev", 0, -5, 5, "second exposure");
++    options.first_meter = optional_string(pr, "first_meter", "");
++    options.second_meter = optional_string(pr, "second_meter", "");
++    options.first_cut = pr.at("first_cut");
++    options.second_cut = pr.at("second_cut");
++    const Json& source = pr.at("second_decode");
++    if (source.is_object()) {
++        Json only = Json::object();
++        for (const char* key : {"white_balance", "raw_mode", "raw_exposure_treatment", "lens", "lens_correction"})
++            if (source.has(key)) only.set(key, source.at(key));
++        const auto next = decode_options(only);
++        options.second_decode = next;
++        options.second_lens = next.lens;
++        options.second_lens_correction = next.lens_correction;
++    }
++    const Json& wb = pr.at("second_wb");
++    if (wb.is_object()) {
++        options.second_decode.camera_tint = options.second_decode.camera_temperature = false;
++        options.second_decode.temperature_k = optional_number(wb, "temperature_k", 5500, 2000, 50000, "second white balance");
++        options.second_decode.tint = optional_number(wb, "tint", 0, -150, 150, "second tint");
++    }
++}
++
+ HostDecode decode_options(const Json& decode) {
+     HostDecode options;
+     if (decode.is_null()) return options;
+@@ -640,6 +681,14 @@
+             if (!(tint >= -150 && tint <= 150)) throw HostError{"bad_request", "white_balance.tint must be -150..150"};
+             options.temperature_k = t;
+             options.tint = tint;
++            options.camera_temperature = wb.at("camera_temperature").as_bool(false);
++            options.camera_tint = wb.at("camera_tint").as_bool(false);
++        } else if (kv.first == "raw_exposure_treatment") {
++            const std::string treatment = kv.second.as_string();
++            if (treatment != "legacy.1" && treatment != "source-reference.1" && treatment != "source-reference.2")
++                throw HostError{"bad_request", "Unknown RAW exposure treatment"};
++            options.source_reference = treatment != "legacy.1";
++            options.reference_offset = treatment == "source-reference.2" ? 1 : 0;
+         } else if (kv.first == "lens_correction") {
+             // LibRaw carries no lens profiles; lensfun's database does (lens_correct.cpp).
+             options.lens_correction = kv.second.as_bool(false);
+@@ -653,23 +702,15 @@
+             options.pair_swap = pr.at("swap").as_bool(false);
+             options.pair_layout = pr.has("turned") || pr.has("first_placement") || pr.has("second_placement");
+             options.pair_turned = pr.at("turned").as_bool(false);
+-            options.first_placement = pair_layout::read(pr.at("first_placement"));
+-            options.second_placement = pair_layout::read(pr.at("second_placement"));
+-            options.first_ev = optional_number(pr, "first_ev", 0, -5, 5, "first exposure");
+-            options.second_ev = optional_number(pr, "second_ev", 0, -5, 5, "second exposure");
+             options.spacing_mm = optional_number(pr, "spacing_mm", 1, 0.5, 2, "pair spacing");
+-            options.first_meter = optional_string(pr, "first_meter", "");
+-            options.second_meter = optional_string(pr, "second_meter", "");
+-            const Json& wb = pr.at("second_wb");
+-            if (wb.is_object()) {
+-                options.second_decode.temperature_k = optional_number(wb, "temperature_k", 5500, 2000, 50000, "second white balance");
+-                options.second_decode.tint = optional_number(wb, "tint", 0, -150, 150, "second tint");
+-            }
++            read_composition(pr, options);
+         } else if (kv.first == "double") {
+             const Json& dx = kv.second;
+             if (dx.is_null()) continue;
+             if (!dx.is_object()) throw HostError{"bad_request", "decode.double must be an object"};
+             options.double_second = require_string(dx, "second");
++            options.double_layout = dx.has("first_placement") || dx.has("second_placement") || dx.has("first_ev") || dx.has("second_ev");
++            if (options.double_layout) read_composition(dx, options);
+             options.double_balance = optional_number(dx, "balance", 0.5, 0.1, 0.9, "decode.double.balance");
+         } else if (kv.first == "perspective") {
+             options.vertical = optional_number(kv.second, "vertical", 0, -30, 30, "vertical perspective");
+@@ -678,6 +719,10 @@
+             const Json& c = kv.second;
+             if (c.is_null()) continue;
+             if (!c.is_object()) throw HostError{"bad_request", "decode.cut must be an object"};
++            options.framing = c.at("geometry");
++            options.gate_photo = c.at("photo");
++            options.gate_ratio = optional_number(c, "gate_ratio", 0, .05, 20, "decode.cut.gate_ratio");
++            options.gate_turns = int(optional_number(c, "host_turns", 0, 0, 3, "decode.cut.host_turns"));
+             options.cut_aspect = optional_number(c, "aspect", 0, 1, 20, "decode.cut.aspect");
+         } else if (kv.first == "lens") {
+             // Which lens (a desktop lens picker): a database lens by maker and model, or a custom one by its
+@@ -685,6 +730,10 @@
+             const Json& l = kv.second;
+             if (l.is_null()) continue;
+             if (!l.is_object()) throw HostError{"bad_request", "decode.lens must be an object"};
++            options.lens.distortion_amount = optional_number(l, "distortion_amount", 1, 0, 1, "lens distortion");
++            options.lens.vignetting_amount = optional_number(l, "vignetting_amount", 1, 0, 1, "lens light falloff");
++            options.lens.chromatic_aberration = l.at("chromatic_aberration").as_bool(true);
++            options.lens.hide_distorted = l.at("hide_distorted").as_bool(true);
+             options.lens.maker = optional_string(l, "maker", "");
+             options.lens.model = optional_string(l, "model", "");
+             options.lens.focal_mm = optional_number(l, "focal_mm", 0, 0, 5000, "decode.lens.focal_mm");
+@@ -704,6 +753,8 @@
+             throw HostError{"unsupported", "decode." + kv.first + " is not supported by this host"};
+         }
+     }
++    const Json& composition = !options.pair_second.empty() ? decode.at("pair") : decode.at("double");
++    if (!composition.has("second_decode")) options.second_decode.raw_mode = options.raw_mode;
+     return options;
+ }
+ 
+@@ -714,6 +765,26 @@
+     Json lens = Json();   // what lens correction did, or why it did not (null: not asked)
+     Json pair = Json();   // a half-frame pair's piece (null: not a pair)
+ };
++
++FloatImage second_picture(const fs::path& path, const HostDecode& options) {
++    FloatImage frame;
++    Probe info;
++    std::string error;
++    if (!decode_linear_prophoto(path, options.second_decode, frame, info, error)) throw HostError{"decode_failed", error};
++    if (options.second_lens_correction && info.kind == FileKind::Raw) {
++        const auto& m = info.metadata;
++        LensApplied applied;
++        lens_correct(frame, m.make, m.model, options.second_lens, m.lens, m.focal_mm.value_or(0),
++                     m.aperture.value_or(0), applied, error);
++    }
++    if (options.second_cut.is_object()) {
++        const auto& cut = options.second_cut;
++        keystone::correct(frame, optional_number(cut, "vertical", 0, -30, 30, "perspective"),
++                          optional_number(cut, "horizontal", 0, -30, 30, "perspective"));
++        frame = gate_geometry(frame, cut);
++    }
++    return frame;
++}
+ 
+ Decoded decode_frame(const fs::path& path, const HostDecode& options) {
+     std::error_code ec;
+@@ -750,17 +821,15 @@
+         d.lens = std::move(lens);
+     }
+     keystone::correct(d.frame, options.vertical, options.horizontal);
++    if (options.first_cut.is_object()) d.frame = gate_geometry(d.frame, options.first_cut);
+     if (!options.double_second.empty()) {
+         // The double's second exposure, decoded as shot, its light added over this frame (before any gate cut).
+         const fs::path second = utf8_path(options.double_second);
+         std::error_code ec3;
+         if (!fs::exists(second, ec3)) throw HostError{"not_found", "the double exposure's second picture is not there: " + options.double_second};
+-        DecodeOptions plain;
+-        plain.raw_mode = options.raw_mode;
+-        FloatImage b;
+-        Probe pb;
+-        if (!decode_linear_prophoto(second, plain, b, pb, error)) throw HostError{"decode_failed", "the double exposure's second picture: " + error};
+-        d.frame = pairing::added(std::move(d.frame), std::move(b), options.double_balance);
++        FloatImage b = second_picture(second, options);
++        d.frame = options.double_layout ? pair_layout::double_exposure(std::move(d.frame), std::move(b), options)
++                     : pairing::added(std::move(d.frame), std::move(b), options.double_balance);
+         Json dbl = Json::object();
+         dbl.set("second", str(options.double_second));
+         dbl.set("balance", number(options.double_balance));
+@@ -772,11 +841,7 @@
+         const fs::path second = utf8_path(options.pair_second);
+         std::error_code ec2;
+         if (!fs::exists(second, ec2)) throw HostError{"not_found", "the pair's second picture is not there: " + options.pair_second};
+-        DecodeOptions plain = options.second_decode;
+-        plain.raw_mode = options.raw_mode;
+-        FloatImage b;
+-        Probe pb;
+-        if (!decode_linear_prophoto(second, plain, b, pb, error)) throw HostError{"decode_failed", "the pair's second picture: " + error};
++        FloatImage b = second_picture(second, options);
+         d.frame = pairing::piece(std::move(d.frame), std::move(b), options);
+         Json pair = Json::object();
+         pair.set("second", str(options.pair_second));
+@@ -786,6 +851,11 @@
+         pair.set("frame_height", number(options.pair_turned ? along : across));
+         pair.set("turned", Json(options.pair_turned));
+         d.pair = std::move(pair);
++    } else if (options.gate_ratio > 0) {
++        if (!options.double_layout) d.frame = gate_geometry(d.frame, resolved_gate(d.frame, options.gate_ratio, options.framing, options.gate_photo));
++        film_direction::source(d.frame, options.gate_turns);
++    } else if (options.framing.is_object()) {
++        d.frame = gate_geometry(d.frame, options.framing);
+     } else if (options.cut_aspect >= 1) {
+         // The largest cut of the gate's shape about the middle, landscape or portrait as the picture is.
+         FloatImage& f = d.frame;
+@@ -864,6 +934,7 @@
+     s->pair_layers = std::move(layers);
+     s->path = path_utf8(path);
+     s->pair_spacing = options.pair_second.empty() ? 0 : options.spacing_mm;
++    s->gate_turns = options.gate_turns;
+     s->pair_swapped = options.pair_swap;
+     s->pair_turned = options.pair_turned;
+     s->width = d.frame.width;
+@@ -904,6 +975,7 @@
+     }
+     spk_session_release(old);
+     s->pair_spacing = options.pair_second.empty() ? 0 : options.spacing_mm;
++    s->gate_turns = options.gate_turns;
+     s->pair_swapped = options.pair_swap;
+     s->pair_turned = options.pair_turned;
+     s->width = d.frame.width;
+@@ -965,6 +1037,7 @@
+     const std::string stamp = optional_string(q.params, "stamp", "");
+     const Json& ls = q.params.at("layers");
+     std::vector<spk_scene_layer> layers;
++    std::vector<std::vector<uint8_t>> oriented;
+     size_t at = 0;
+     if (ls.is_array()) {
+         for (const Json& l : ls.items()) {
+@@ -976,6 +1049,12 @@
+             const size_t bytes = size_t(x.width) * x.height * 2;
+             if (at + bytes > q.payload.size()) throw HostError{"bad_request", "scene_layers: the payload is shorter than the planes"};
+             x.plane = const_cast<uint8_t*>(q.payload.data() + at);
++            if (s->gate_turns) {
++                oriented.emplace_back();
++                film_direction::turn(q.payload.data()+at,x.width,x.height,x.width,2,4-s->gate_turns,oriented.back());
++                x.plane=oriented.back().data();
++                if (s->gate_turns%2) std::swap(x.width,x.height);
++            }
+             at += bytes;
+             const Json& g = l.at("log_gain");
+             for (int c = 0; c < 3; ++c)
+@@ -1032,7 +1111,8 @@
+     progress_event(*s, progress_id, 0.9, "transform");
+     const auto t1 = Clock::now();
+     Json image;
+-    package_pixels(result.r, s->output_space, q.params, image, payload);
++    std::vector<uint16_t> shown;
++    package_pixels(film_direction::canvas(result.r,s->gate_turns,shown), s->output_space, q.params, image, payload);
+     Json r = Json::object();
+     r.set("image", std::move(image));
+     r.set("tier", str(tier));
+@@ -1085,7 +1165,8 @@
+     if (st != SPK_OK) { if (reply) spk_string_free(reply); engine_fail(st, "preview_stock_lut"); }
+     Json info = take_json(reply);
+     Json image;
+-    package_pixels(result.r, space, q.params, image, payload);
++    std::vector<uint16_t> shown;
++    package_pixels(film_direction::canvas(result.r,s->gate_turns,shown), space, q.params, image, payload);
+     Json r = Json::object();
+     r.set("image", std::move(image));
+     r.set("lut", std::move(info));
+@@ -1181,8 +1262,10 @@
+     progress_event(*s, progress_id, 0.7, "encode");
+     const OutputTransform& t = transform(s->output_space, space);
+     std::vector<float> lin;
+-    uint32_t w = result.r.width, h = result.r.height;
+-    t.to_linear(result.r.rgba16, w, h, result.r.row_stride_px ? result.r.row_stride_px : w, lin);
++    std::vector<uint16_t> shown;
++    const auto view=film_direction::canvas(result.r,s->gate_turns,shown);
++    uint32_t w=view.width,h=view.height;
++    t.to_linear(view.rgba16, w, h, view.row_stride_px ? view.row_stride_px : w, lin);
+     shrink_to(lin, w, h, long_edge);
+     std::vector<uint8_t> icc, bytes;
+     std::string error;
+@@ -1256,6 +1339,8 @@
+     return r;
+ }
+ 
++#include "hdr-gain.hpp"
++
+ Json m_export_cube(const Request& q) {
+     need_engine();
+     const std::string stock = require_string(q.params, "print_stock");
+@@ -1283,11 +1368,13 @@
+     const spk_status st = spk_export_di(s->handle, stock.empty() ? nullptr : stock.c_str(), &result.r, &reply);
+     if (st != SPK_OK) { if (reply) spk_string_free(reply); engine_fail(st, "export_di"); }
+     Json info = take_json(reply);
+-    const uint32_t w = result.r.width, h = result.r.height, stride = result.r.row_stride_px ? result.r.row_stride_px : w;
++    std::vector<uint16_t> shown;
++    const auto view=film_direction::canvas(result.r,s->gate_turns,shown);
++    const uint32_t w = view.width, h = view.height, stride = view.row_stride_px ? view.row_stride_px : w;
+     std::vector<uint16_t> rgb(size_t(w) * h * 3);
+     for (uint32_t y = 0; y < h; ++y)
+         for (uint32_t x = 0; x < w; ++x)
+-            for (int c = 0; c < 3; ++c) rgb[(size_t(y) * w + x) * 3 + c] = result.r.rgba16[(size_t(y) * stride + x) * 4 + c];
++            for (int c = 0; c < 3; ++c) rgb[(size_t(y) * w + x) * 3 + c] = view.rgba16[(size_t(y) * stride + x) * 4 + c];
+     std::vector<uint8_t> bytes;
+     std::string error;
+     // Normalised negative density, not a colour space: no ICC profile.
+@@ -1323,6 +1410,8 @@
+     else if (m == "progress") result = m_progress(q);
+     else if (m == "export_image") result = m_export_image(q);
+     else if (m == "write_image") result = m_write_image(q);
++    else if (m == "hdr_gain") result = hdr_gain::map(q, payload);
++    else if (m == "hdr_curve") result = hdr_gain::curve(q);
+     else if (m == "export_cube") result = m_export_cube(q);
+     else if (m == "export_di") result = m_export_di(q);
+     else throw HostError{"unsupported", "unknown method '" + m + "'"};
+--- a/engine/host/image_io.cpp
++++ b/engine/host/image_io.cpp
+@@ -710,6 +710,8 @@
+     std::string lens = trimmed(raw.imgdata.lens.Lens, sizeof raw.imgdata.lens.Lens);
+     if (lens.empty()) lens = trimmed(raw.imgdata.lens.makernotes.Lens, sizeof raw.imgdata.lens.makernotes.Lens);
+     meta.lens = lens;
++    if (raw.imgdata.shootinginfo.ExposureProgram > 0) meta.exposure_program = raw.imgdata.shootinginfo.ExposureProgram;
++    if (raw.imgdata.shootinginfo.MeteringMode > 0) meta.metering_mode = raw.imgdata.shootinginfo.MeteringMode;
+     if (other.iso_speed > 0) meta.iso = other.iso_speed;
+     if (other.shutter > 0) meta.shutter_s = other.shutter;
+     if (other.aperture > 0) meta.aperture = other.aperture;
+@@ -727,6 +729,8 @@
+         std::strftime(buf, sizeof buf, "%Y:%m:%d %H:%M:%S", &tm);
+         meta.datetime_original = buf;
+     }
++    const float baseline = raw.imgdata.color.dng_levels.baseline_exposure;
++    if (std::isfinite(baseline) && std::abs(baseline) <= 16) meta.baseline_ev = baseline;
+     meta.orientation = flip_to_orientation(raw.imgdata.sizes.flip);
+     double t = 0, tint = 0;
+     if (as_shot_temperature_tint(raw, t, tint)) {
+@@ -787,24 +791,28 @@
+         spk::io::DecodedRaw decoded;
+         std::array<float, 4> mul{};
+         if (custom_wb) {
+-            if (options.raw_mode == "headroom") {
+-                error = std::string(kUnsupportedPrefix) + "a custom white balance is not available in headroom mode";
+-                return false;
+-            }
+             auto raw = std::make_unique<LibRaw>(LIBRAW_OPTIONS_NO_DATAERR_CALLBACK);
+             if (!raw_open(*raw, path, error)) return false;
+-            if (!multipliers_for(*raw, *options.temperature_k, options.tint.value_or(0.0), mul, error)) {
++            const double temperature = options.camera_temperature
++                ? probe.metadata.as_shot_temperature_k.value_or(*options.temperature_k) : *options.temperature_k;
++            const double tint = options.camera_tint
++                ? probe.metadata.as_shot_tint.value_or(options.tint.value_or(0)) : options.tint.value_or(0);
++            if (!multipliers_for(*raw, temperature, tint, mul, error)) {
+                 error = kUnsupportedPrefix + error;
+                 return false;
+             }
+         }
+         const bool ok = options.raw_mode == "headroom"
+-                            ? spk::io::decode_raw_headroom(path, decoded, error)
++                            ? spk::io::decode_raw_headroom_wb(path, custom_wb ? &mul : nullptr, decoded, error)
+                             : spk::io::decode_raw_compatible(path, custom_wb ? &mul : nullptr, decoded, error);
+         if (!ok) return false;
+         out.width = decoded.width;
+         out.height = decoded.height;
+         out.rgb = std::move(decoded.rgb);   // LibRaw already applied the flip
++        if (options.source_reference) {
++            const float gain = float(std::exp2(probe.metadata.baseline_ev + options.reference_offset));
++            if (gain != 1) for (float& pixel : out.rgb) pixel *= gain;
++        }
+         return true;
+     }
+     Raster r;
+--- a/engine/host/image_io.hpp
++++ b/engine/host/image_io.hpp
+@@ -29,6 +29,9 @@
+ struct Metadata {
+     std::string make, model, lens, datetime_original;
+     std::optional<double> iso, shutter_s, aperture, focal_mm;
++    std::optional<int> exposure_program, metering_mode;
++    std::optional<double> exposure_bias_ev;
++    double baseline_ev = 0;
+     int orientation = 1;   // EXIF 1..8, of the file as stored
+     // RAW only: the as-shot illuminant as Temperature/Tint (white_balance.hpp).
+     std::optional<double> as_shot_temperature_k, as_shot_tint;
+@@ -59,7 +62,10 @@
+ // The frame the engine develops: linear ProPhoto, orientation applied.
+ struct DecodeOptions {
+     std::string raw_mode = "compatible16";   // or "headroom"
+-    // R2: a custom white balance at decode (RAW, compatible16 only).
++    // Mac FrameEdit chooses a source exposure reference per RAW.
++    bool source_reference = false;
++    double reference_offset = 0;
++    bool camera_temperature = false, camera_tint = false;
+     std::optional<double> temperature_k, tint;
+ };
+ // Thrown as a plain error string prefixed "unsupported:" when a decode option
+--- a/engine/host/lens_correct.cpp
++++ b/engine/host/lens_correct.cpp
+@@ -200,12 +200,14 @@
+         }
+     }
+ 
+-    int flags = LF_MODIFY_DISTORTION | LF_MODIFY_TCA | LF_MODIFY_SCALE;
++    int flags = choice.distortion_amount > 0 ? LF_MODIFY_DISTORTION : 0;
++    if (choice.chromatic_aberration) flags |= LF_MODIFY_TCA;
++    if (choice.hide_distorted && choice.distortion_amount > 0) flags |= LF_MODIFY_SCALE;
+     // Vignetting depends on the f-number: no f-number, no vignetting correction (a custom lens has its own).
+-    if (aperture > 0 || choice.custom) flags |= LF_MODIFY_VIGNETTING;
++    if (choice.vignetting_amount > 0 && (aperture > 0 || choice.custom)) flags |= LF_MODIFY_VIGNETTING;
+     lfModifier mod(lens, crop, int(img.width), int(img.height));
+     const int done = mod.Initialize(lens, LF_PF_F32, float(focal), aperture > 0 ? float(aperture) : 8.0f,
+-                                    float(choice.distance_m), 0.0f /* automatic: no empty corners */,
++                                    float(choice.distance_m), choice.hide_distorted ? 0.0f : 1.0f,
+                                     lens->Type, flags, false);
+     applied = LensApplied{};
+     applied.maker = ml(lens->Maker);
+@@ -223,8 +225,13 @@
+     // 1. vignetting, on the image as taken
+     if (applied.vignetting)
+         rows_parallel(H, [&](uint32_t y) {
+-            mod.ApplyColorModification(img.rgb.data() + size_t(y) * W * 3, 0.0f, float(y), int(W), 1,
++            float* line = img.rgb.data() + size_t(y) * W * 3;
++            std::vector<float> before;
++            if (choice.vignetting_amount < 1) before.assign(line, line + size_t(W) * 3);
++            mod.ApplyColorModification(line, 0.0f, float(y), int(W), 1,
+                                        LF_CR_3(RED, GREEN, BLUE), stride);
++            for (size_t i = 0; i < before.size(); ++i)
++                line[i] = before[i] + float(choice.vignetting_amount) * (line[i] - before[i]);
+         });
+     // 2. distortion, lateral CA and the scale: one resample, a position per channel
+     if (done & (LF_MODIFY_DISTORTION | LF_MODIFY_TCA | LF_MODIFY_SCALE)) {
+@@ -237,7 +244,14 @@
+             }
+             float* o = out.data() + size_t(y) * W * 3;
+             for (uint32_t x = 0; x < W; ++x)
+-                for (int c = 0; c < 3; ++c) o[3 * x + c] = sample(img, c, pos[6 * x + 2 * c], pos[6 * x + 2 * c + 1]);
++                for (int c = 0; c < 3; ++c) {
++                    // Scale the common distortion field while retaining lateral CA's per-channel displacement.
++                    const float undo = 1.f - float(choice.distortion_amount);
++                    const float sx = pos[6*x+2*c] + undo * (float(x) - pos[6*x+2]);
++                    const float sy = pos[6*x+2*c+1] + undo * (float(y) - pos[6*x+3]);
++                    const bool outside = sx < 0 || sy < 0 || sx > W - 1 || sy > H - 1;
++                    o[3*x+c] = outside && !choice.hide_distorted ? 0.f : sample(img, c, sx, sy);
++                }
+         });
+         img.rgb.swap(out);
+     }
+--- a/engine/host/lens_correct.hpp
++++ b/engine/host/lens_correct.hpp
+@@ -24,6 +24,8 @@
+ };
+ 
+ struct LensChoice {
++    double distortion_amount = 1, vignetting_amount = 1;
++    bool hide_distorted = true, chromatic_aberration = true;
+     bool custom = false;        // the numbers below, not the database
+     CustomLens numbers;
+     std::string maker, model;   // empty: the EXIF lens (a custom lens: its name)
+--- a/engine/src/io/raw_decoder.cpp
++++ b/engine/src/io/raw_decoder.cpp
+@@ -329,6 +329,11 @@
+ 
+ bool decode_raw_headroom(const std::filesystem::path& source,
+                          DecodedRaw& out, std::string& error) {
++    return decode_raw_headroom_wb(source, nullptr, out, error);
++}
++
++bool decode_raw_headroom_wb(const std::filesystem::path& source, const std::array<float, 4>* user_mul,
++                            DecodedRaw& out, std::string& error) {
+     error.clear();
+     const auto total_start = Clock::now();
+     try {
+@@ -338,6 +343,19 @@
+         }
+         auto raw = std::make_unique<HeadroomLibRaw>();
+         configure_compatible(raw->imgdata.params);
++        if (user_mul) {
++            // A caller-chosen white balance (the host's Temperature/Tint):
++            // LibRaw's own user multipliers replace the as-shot ones, through
++            // the same scale_colors() step.
++            for (unsigned c = 0; c < 4; ++c) {
++                if (!std::isfinite((*user_mul)[c]) || (*user_mul)[c] <= 0.0f) {
++                    error = "RAW process: invalid user white-balance multiplier";
++                    return false;
++                }
++                raw->imgdata.params.user_mul[c] = (*user_mul)[c];
++            }
++            raw->imgdata.params.use_camera_wb = 0;
++        }
+         // LibRaw's Ignore mode prevents WB multipliers above one, but does not
+         // reconstruct sensor saturation and still uses uint16 intermediates.
+         raw->imgdata.params.highlight = 1;
+@@ -371,7 +389,7 @@
+             return false;
+         }
+         decoded.metadata.process_warnings = raw->imgdata.process_warnings;
+-        if (decoded.metadata.process_warnings & LIBRAW_WARN_BAD_CAMERA_WB) {
++        if (!user_mul && (decoded.metadata.process_warnings & LIBRAW_WARN_BAD_CAMERA_WB)) {
+             error = "RAW process: LibRaw rejected camera/as-shot white balance";
+             return false;
+         }
+--- a/engine/src/io/raw_decoder.hpp
++++ b/engine/src/io/raw_decoder.hpp
+@@ -92,6 +92,8 @@
+ // non-clipped pixels need not equal the compatibility policy byte for byte.
+ // Unsupported sensor/layout/WB cases fail explicitly; compatible16 is never
+ // substituted. On failure, out is unchanged.
++bool decode_raw_headroom_wb(const std::filesystem::path& source, const std::array<float, 4>* user_mul,
++                            DecodedRaw& out, std::string& error);
+ bool decode_raw_headroom(const std::filesystem::path& source,
+                          DecodedRaw& out, std::string& error);
+ 

@@ -1,0 +1,93 @@
+--- a/engine/host/main.cpp
++++ b/engine/host/main.cpp
+@@ -403,2 +403,3 @@
+         methods.push(str(m));
++    methods.push(str("find_repairs"));
+     r.set("methods", std::move(methods));
+@@ -1099,2 +1100,82 @@
+ // at the same resolution as the sampling preview returned to the browser.
++#include "repair-find.hpp"
++
++// Decode before the cut, repairs and marks. Only this workspace's opened path
++// and the source's photographic decode settings feed the canonical plane.
++Json m_find_repairs(const Request& q) {
++    const auto session=find_session(q.params);
++    const Json& supplied=q.params.at("decode");
++    Json safe=Json::object();
++    for(const char* key:{"raw_mode","white_balance","raw_exposure_treatment","lens_correction","lens"})
++        if(supplied.has(key))safe.set(key,supplied.at(key));
++    const std::string kind=require_string(q.params,"kind");
++    if(kind!="dust" && kind!="scratches")throw HostError{"bad_request","Unknown repair finder."};
++    const double sensitivity=optional_number(q.params,"sensitivity",50,0,100,"repair sensitivity");
++    FloatImage image=std::move(decode_frame(utf8_path(session->path),decode_options(safe)).frame);
++    const double scale=std::min(1.,4096./std::max(image.width,image.height));
++    const int w=std::max(1,int(std::lround(image.width*scale))),h=std::max(1,int(std::lround(image.height*scale)));
++    if(scale<1) {
++        std::vector<float> reduced;resize_area(image.rgb.data(),image.width,image.height,3,w,h,reduced);image.rgb.swap(reduced);
++    }
++    repair_find::Plane lum(size_t(w)*h);
++    for(size_t i=0;i<lum.size();i++){
++        float* rgb=&image.rgb[i*3];
++        const float r=rgb[0],g=rgb[1],b=rgb[2];
++        // Y of the Bradford-adapted linear sRGB triple (from the host's ProPhoto D50 colorants).
++        rgb[0]=2.03407594*r-.72733421*g-.30674173*b;
++        rgb[1]=-.22881332*r+1.23173016*g-.00291684*b;
++        rgb[2]=-.00856984*r-.15328657*g+1.16185641*b;
++        lum[i]=std::log(std::max(0.f,.2126f*rgb[0]+.7152f*rgb[1]+.0722f*rgb[2])+1e-4f);
++    }
++    const bool dust=kind=="dust";
++    auto readStroke=[&](const Json& item, bool requirePoint) {
++        const auto& vertices=item.at("points").items();
++        if((requirePoint && vertices.empty()) || vertices.size()>8192)throw HostError{"bad_request","Invalid repair point count."};
++        repair_find::Defect stroke{};
++        for(const auto& p:vertices)stroke.points.push_back({optional_number(p,"x",0,0,1,"repair x")*w,optional_number(p,"y",0,0,1,"repair y")*h});
++        stroke.radius=optional_number(item,"radius",0,0,1,"repair radius")*std::max(w,h);
++        return stroke;
++    };
++    std::vector<repair_find::Defect> found;
++    if(q.params.has("stroke"))found.push_back(readStroke(q.params.at("stroke"),true));
++    else found=repair_find::find(std::move(lum),w,h,sensitivity,dust);
++    const size_t limit=dust?400:60, capped=found.size()>limit?found.size()-limit:0;
++    if(capped)found.resize(limit);
++    std::vector<unsigned char> occupied(size_t(w)*h);
++    for(const auto& d:found)repair_find::occupy(occupied,w,h,d.points,d.radius);
++    const auto& retained=q.params.at("occupied").items();
++    if(retained.size()>1000)throw HostError{"bad_request","Too many repair strokes."};
++    std::vector<std::pair<size_t,repair_find::Defect>> unplaced;
++    for(size_t i=0;i<retained.size();++i){
++        const auto& item=retained[i];
++        auto stroke=readStroke(item,false);
++        if(stroke.points.empty())continue;
++        repair_find::occupy(occupied,w,h,stroke.points,stroke.radius);
++        if(!item.has("shift"))unplaced.emplace_back(i,std::move(stroke));
++    }
++    Json items=Json::array();
++    for(const auto& defect:found) {
++        Json item=Json::object(),points=Json::array();
++        for(const auto& p:defect.points){
++            Json point=Json::object();point.set("x",number(p.x/w));point.set("y",number(p.y/h));points.push(std::move(point));
++        }
++        item.set("points",std::move(points));item.set("radius",number(defect.radius/std::max(w,h)));
++        if(auto shift=repair_find::chooseShift(defect,image.rgb,w,h,occupied)){
++            Json source=Json::object();source.set("dx",number(shift->x));source.set("dy",number(shift->y));item.set("shift",std::move(source));
++        }
++        items.push(std::move(item));
++    }
++    Json patches=Json::array();
++    for(const auto& [index,stroke]:unplaced){
++        if(auto shift=repair_find::chooseShift(stroke,image.rgb,w,h,occupied)){
++            Json patch=Json::object();patch.set("index",number(index));
++            patch.set("dx",number(shift->x));patch.set("dy",number(shift->y));patches.push(std::move(patch));
++        }
++    }
++    Json result=Json::object();result.set("items",std::move(items));result.set("capped",number(capped));
++    result.set("patches",std::move(patches));
++    if(q.params.has("stroke"))result.set("placed",Json(true));
++    return result;
++}
++
+ Json m_neutral_pick(const Request& q, std::vector<uint8_t>& payload) {
+@@ -1490,2 +1571,3 @@
+     else if (m == "get_params") result = m_get_params(q);
++    else if (m == "find_repairs") result = m_find_repairs(q);
+     else if (m == "neutral_pick") result = m_neutral_pick(q, payload);

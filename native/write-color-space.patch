@@ -1,0 +1,24 @@
+--- a/engine/host/main.cpp
++++ b/engine/host/main.cpp
+@@ -1142,7 +1142,20 @@
+     }
+     const Exif* ex = exif ? &*exif : nullptr;
+     const size_t pixels = size_t(w) * h;
+-    auto sample = [&](size_t i) { return uint16_t(q.payload[2 * i] | (q.payload[2 * i + 1] << 8)); };
++    auto wire_sample = [&](size_t i) { return uint16_t(q.payload[2 * i] | (q.payload[2 * i + 1] << 8)); };
++    const std::string source_space = engine_space_name(optional_string(q.params, "source_color_space", space));
++    if (source_space.empty()) throw HostError{"bad_request", "unknown source_color_space"};
++    std::vector<uint16_t> converted;
++    if (source_space != space) {
++        need_engine();
++        const OutputTransform& output = transform(source_space, space);
++        converted.resize(pixels * 4);
++        for (size_t i = 0; i < converted.size(); ++i) converted[i] = wire_sample(i);
++        std::vector<float> linear;
++        output.to_linear(converted.data(), uint32_t(w), uint32_t(h), uint32_t(w), linear);
++        output.encode_rgba16(linear, converted);
++    }
++    auto sample = [&](size_t i) { return converted.empty() ? wire_sample(i) : converted[i]; };
+     bool ok;
+     if (format == "tiff16") {
+         std::vector<uint16_t> rgb(pixels * 3);

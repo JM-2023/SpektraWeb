@@ -1,0 +1,157 @@
+--- a/engine/host/output.hpp
++++ b/engine/host/output.hpp
+@@ -30,13 +30,18 @@
+     bool identity() const { return identity_; }
+     // Encoded source RGBA16 (row stride in pixels) -> linear target RGB float.
+     void to_linear(const uint16_t* rgba16, uint32_t width, uint32_t height, uint32_t stride_px,
+-                   std::vector<float>& rgb) const;
++                   std::vector<float>& rgb, bool file_transform = false) const;
++    // Encoded, unclipped RGB float32 LE from Layer 2 -> final-depth target codes
++    // in an RGBA16 carrier. The target's transform runs before quantisation.
++    void pack_rgbf32(const uint8_t* input, size_t stride_bytes, uint32_t width, uint32_t height,
++                     bool eight_bit, std::vector<uint16_t>& packed) const;
+     // Linear target RGB -> encoded target, then quantised.
+     void encode_rgba8(const std::vector<float>& rgb, std::vector<uint8_t>& rgba) const;
+     void encode_rgba16(const std::vector<float>& rgb, std::vector<uint16_t>& rgba) const;
+     uint32_t target_mode() const { return dst_mode_; }
+ 
+ private:
++    void convert_linear(const float* src, float* dst, float e_c, float inv_FL4, bool shortcut) const;
+     std::string src_, dst_;
+     bool identity_ = false;
+     uint32_t src_mode_ = 0, dst_mode_ = 0;
+--- a/engine/host/output.cpp
++++ b/engine/host/output.cpp
+@@ -108,7 +108,7 @@
+ // `e_c` and `inv_FL4` depend only on the viewing conditions, so the caller computes them once.
+ static inline void cam16ucs_into(float rgb[3], const std::array<float, 9>& m2x, const std::array<float, 9>& m2r,
+                                  const std::array<float, 22>& k, const float* cmax, uint32_t nL, uint32_t nh,
+-                                 bool lc_active, float e_c, float inv_FL4) {
++                                 bool lc_active, float e_c, float inv_FL4, bool shortcut) {
+     using std::pow; using std::fabs; using std::sqrt; using std::log; using std::exp;
+     const float F_L = k[0], N_bb = k[1], N_cb = k[2], z = k[4], A_w = k[5], c_ = k[6], N_c = k[7];
+     const float L_grid0 = k[8], L_grid1 = k[9], h_grid0 = k[10], h_step = k[11];
+@@ -187,7 +187,7 @@
+     float d = Mp / safe;
+     // Nothing compressed: J and M go back unchanged, and the inverse of the forward model is the
+     // input. t > 0 and sq > 0 keep the achromatic branch (t2 == 0 below) on the full path.
+-    if (d <= threshold && !lightness_moved && t > 0.0f && sq > 0.0f && C > 0.0f) return;
++    if (shortcut && d <= threshold && !lightness_moved && t > 0.0f && sq > 0.0f && C > 0.0f) return;
+     if (d > threshold) {
+         const float sc = limit - threshold;
+         const float xk = (d - threshold) / sc;
+@@ -259,8 +259,52 @@
+     for (auto& th : pool) th.join();
+ }
+ 
++void OutputTransform::convert_linear(const float* src, float* dst, float e_c, float inv_FL4, bool shortcut) const {
++    if (identity_) {
++        std::copy_n(src, 3, dst);
++        return;
++    }
++    for (int i = 0; i < 3; ++i)
++        dst[i] = matrix_[i * 3] * src[0] + matrix_[i * 3 + 1] * src[1] + matrix_[i * 3 + 2] * src[2];
++    // File transforms use the chroma knee only: the engine has already rolled highlights.
++    if (cam16_) cam16ucs_into(dst, m2x_, m2r_, k_, cmax_, nl_, nh_, lightness_ && shortcut, e_c, inv_FL4, shortcut);
++}
++
++void OutputTransform::pack_rgbf32(const uint8_t* input, size_t stride_bytes, uint32_t w, uint32_t h,
++                                  bool eight_bit, std::vector<uint16_t>& packed) const {
++    const float e_c = std::pow(1.64f - std::pow(0.29f, k_[3]), 0.73f);
++    const float inv_FL4 = std::pow(k_[0], 0.25f);
++    const float levels = eight_bit ? 255.0f : 65535.0f;
++    packed.resize(size_t(w) * h * 4);
++    parallel(h, [&](uint32_t first, uint32_t last) {
++        for (uint32_t y = first; y < last; ++y) {
++            const uint8_t* row = input + size_t(y) * stride_bytes;
++            for (uint32_t x = 0; x < w; ++x) {
++                float color[3];
++                std::memcpy(color, row + size_t(x) * sizeof(color), sizeof(color));
++                if (!identity_) {
++                    float decoded[3], target[3];
++                    for (int c = 0; c < 3; ++c) decoded[c] = cctf_decode_mode(color[c], src_mode_);
++                    convert_linear(decoded, target, e_c, inv_FL4, false);
++                    // On Apple Metal the fractional Adobe RGB power takes the magnitude
++                    // for negative inputs. C++ pow would produce NaN and write black.
++                    for (int c = 0; c < 3; ++c)
++                        color[c] = cctf_encode_mode(dst_mode_ == 2 ? std::fabs(target[c]) : target[c], dst_mode_);
++                }
++                auto* pixel = packed.data() + 4 * (size_t(y) * w + x);
++                for (int c = 0; c < 3; ++c) {
++                    const float v = std::isnan(color[c]) ? 0.0f : std::clamp(color[c], 0.0f, 1.0f);
++                    const uint16_t code = uint16_t(v * levels + 0.5f);
++                    pixel[c] = eight_bit ? uint16_t(code * 257) : code;
++                }
++                pixel[3] = 65535;
++            }
++        }
++    });
++}
++
+ void OutputTransform::to_linear(const uint16_t* rgba16, uint32_t w, uint32_t h, uint32_t stride,
+-                                std::vector<float>& rgb) const {
++                                std::vector<float>& rgb, bool file_transform) const {
+     rgb.resize(size_t(w) * h * 3);
+     // One decode per code value: the source is 16-bit.
+     std::vector<float> decode(65536);
+@@ -274,13 +318,7 @@
+             for (uint32_t x = 0; x < w; ++x) {
+                 float v[3] = {decode[row[x * 4]], decode[row[x * 4 + 1]], decode[row[x * 4 + 2]]};
+                 float lin[3];
+-                if (identity_) {
+-                    lin[0] = v[0]; lin[1] = v[1]; lin[2] = v[2];
+-                } else {
+-                    for (int i = 0; i < 3; ++i)
+-                        lin[i] = matrix_[i * 3] * v[0] + matrix_[i * 3 + 1] * v[1] + matrix_[i * 3 + 2] * v[2];
+-                    if (cam16_) cam16ucs_into(lin, m2x_, m2r_, k_, cmax_, nl_, nh_, lightness_, e_c, inv_FL4);
+-                }
++                convert_linear(v, lin, e_c, inv_FL4, !file_transform);
+                 out[x * 3] = lin[0]; out[x * 3 + 1] = lin[1]; out[x * 3 + 2] = lin[2];
+             }
+         }
+--- a/engine/host/main.cpp
++++ b/engine/host/main.cpp
+@@ -330,7 +330,7 @@
+     if (target.empty()) throw HostError{"bad_request", "display must be srgb, display-p3 or prophoto"};
+     const OutputTransform& t = transform(source_space, target);
+     std::vector<float> lin;
+-    t.to_linear(r.rgba16, w, h, stride, lin);
++    t.to_linear(r.rgba16, w, h, stride, lin, params.at("file_transform").as_bool(false));
+     if (format == "rgba8") {
+         t.encode_rgba8(lin, payload);
+         image.set("row_bytes", number(double(w) * 4));
+@@ -1443,7 +1443,7 @@
+     std::vector<uint16_t> shown;
+     const auto view=film_direction::canvas(result.r,s->gate_turns,shown);
+     uint32_t w=view.width,h=view.height;
+-    t.to_linear(view.rgba16, w, h, view.row_stride_px ? view.row_stride_px : w, lin);
++    t.to_linear(view.rgba16, w, h, view.row_stride_px ? view.row_stride_px : w, lin, q.params.at("file_transform").as_bool(false));
+     shrink_to(lin, w, h, long_edge);
+     std::vector<uint8_t> icc, bytes;
+     std::string error;
+@@ -1465,8 +1465,11 @@
+     if (space.empty()) throw HostError{"bad_request", "color_space must be sRGB, display-p3 or prophoto"};
+     const int w = q.params.at("width").as_int(0), h = q.params.at("height").as_int(0);
+     if (w <= 0 || h <= 0) throw HostError{"bad_request", "width and height are required"};
+-    if (q.payload.size() != size_t(w) * size_t(h) * 8)
+-        throw HostError{"bad_request", "payload must be width*height*8 bytes of rgba16"};
++    const std::string pixels_format = optional_string(q.params, "source_format", "rgba16");
++    if (pixels_format != "rgba16" && pixels_format != "rgbf32") throw HostError{"bad_request", "Unknown source pixel format"};
++    const bool extended = pixels_format == "rgbf32";
++    if (q.payload.size() != size_t(w) * size_t(h) * (extended ? 12 : 8))
++        throw HostError{"bad_request", "Pixel payload size does not match image dimensions and format"};
+     const bool overwrite = q.params.at("overwrite").as_bool(false);
+     const int quality = q.params.at("quality").as_int(92);
+     std::vector<uint8_t> icc, bytes;
+@@ -1487,7 +1490,10 @@
+     const std::string source_space = engine_space_name(optional_string(q.params, "source_color_space", space));
+     if (source_space.empty()) throw HostError{"bad_request", "unknown source_color_space"};
+     std::vector<uint16_t> converted;
+-    if (source_space != space) {
++    if (extended) {
++        need_engine();
++        transform(source_space, space).pack_rgbf32(q.payload.data(), size_t(w) * 12, w, h, format != "tiff16", converted);
++    } else if (source_space != space) {
+         need_engine();
+         const OutputTransform& output = transform(source_space, space);
+         converted.resize(pixels * 4);

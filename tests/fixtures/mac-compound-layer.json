@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "items": [
+    {
+      "id": "dfd87f6b-c4cc-46f1-a47c-f370cce7965c",
+      "stage": "finished",
+      "on": true,
+      "opacity": 0.9,
+      "feather": 0.035,
+      "invert": false,
+      "name": "Brush and radial",
+      "finished": {
+        "exposure": 0.75
+      },
+      "parts": [
+        {
+          "id": "8f7be299-6e48-423a-a517-27ce35bf562b",
+          "on": true,
+          "join": "add",
+          "kind": "brush",
+          "brush": {
+            "strokes": [
+              {
+                "radius": 0.11,
+                "hardness": 0.65,
+                "flow": 0.9,
+                "points": "/z9lpnqUo3CY2WWm"
+              }
+            ]
+          }
+        },
+        {
+          "id": "437667c5-1708-4b47-b2a9-aa0b5ac184c5",
+          "on": true,
+          "join": "subtract",
+          "kind": "radial",
+          "radial": {
+            "centre": {
+              "x": 0.56,
+              "y": 0.45
+            },
+            "rx": 0.08,
+            "ry": 0.12,
+            "angle": 18,
+            "feather": 0.3
+          }
+        }
+      ]
+    }
+  ]
+}

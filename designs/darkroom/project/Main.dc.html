@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SpektraWeb</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet><style>body{margin:0;background:#171b20}*{box-sizing:border-box}h1,h2,p{margin:0}.desk{grid-template-columns:210px minmax(0,1fr) 220px}.top{justify-content:space-between}@media(max-width:860px){.desk{grid-template-columns:minmax(0,1fr)}.top{flex-wrap:wrap}.proof{order:-1}}</style></helmet>
+<div style="background:#191e24;color:#e8ecee;font:15px/1.45 system-ui,sans-serif;width:100%;min-height:830px;display:flex;flex-direction:column">
+<header class="top" style="display:flex;align-items:center;gap:24px;background:#1f252d;padding:16px 24px;border-bottom:1px solid #414952">
+<div style="display:flex;align-items:center;gap:10px"><img alt="" src="/_blob/32e060da21769b0adad2059341886609" style="width:38px;height:38px;border-radius:8px"><span style="font-size:23px;font-weight:650;letter-spacing:-1px">SpektraWeb</span></div>
+<nav aria-label="Workspace" style="display:flex;align-items:center;gap:28px;color:#c7cfd4"><span>Library</span><strong style="color:#edc280">Develop</strong><span>Edit</span></nav>
+<div style="display:flex;align-items:center;gap:12px"><span style="border:1px solid #67717c;border-radius:5px;padding:8px 18px">Import</span><span style="background:#e8b978;color:#202329;border-radius:5px;padding:8px 18px">Export</span></div>
+</header>
+<div class="desk" style="display:grid;flex:1;min-width:0;gap:1px;background:#39404a">
+<aside style="display:flex;flex-direction:column;gap:24px;padding:22px 18px;background:#242b32">
+<h2 style="font-size:16px;letter-spacing:.02em">Film and paper</h2>
+<div style="display:flex;flex-direction:column;align-items:flex-start;gap:8px"><span style="color:#bec8ca;font-size:12px">Film</span><img src="/_blob/0cd832fa4f223b53d830ea49bcddc67d" alt="Kodak Portra 400 film box" style="width:92px;height:88px;object-fit:contain"><strong>Kodak Portra 400</strong></div>
+<div style="display:flex;flex-direction:column;gap:7px"><span style="color:#bec8ca;font-size:12px">Paper</span><strong>Kodak Supra Endura</strong></div>
+<div style="display:flex;flex-direction:column;gap:16px;border-top:1px solid #424a50;padding-top:20px"><span>Presets</span><span>Enlarger</span><span>Film edge</span><span>Date back</span><span>Crop</span></div>
+</aside>
+<main class="proof" style="background:#171b20;display:flex;flex-direction:column;gap:18px;padding:16px;min-width:0">
+<div style="display:flex;justify-content:space-between;color:#bdc7cd;font-size:13px"><span>Viewer</span><span>Fit to window</span></div>
+<img src="/_blob/3b601e359aa1b69bd8bcbb413c9a76cd" alt="Original photograph of the Bund" style="width:100%;height:470px;object-fit:contain;background:#101418">
+<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;padding:0 8px"><div><span style="color:#bdc7cd;font-size:12px">Sample original</span><h1 style="font-size:27px;font-weight:550">The Bund</h1></div><span style="border:1px solid #a28860;border-radius:5px;color:#f2c98d;padding:9px 15px">Develop sample</span></div>
+<div style="display:flex;align-items:center;gap:16px;padding:14px 8px;border-top:1px solid #424a50"><img src="/_blob/3b601e359aa1b69bd8bcbb413c9a76cd" alt="Selected sample of the Bund" style="width:84px;height:56px;object-fit:cover;border:2px solid #eceff1"><span style="color:#bdc7cd;font-size:12px">Samples</span></div>
+</main>
+<aside style="display:flex;flex-direction:column;gap:22px;padding:22px 18px;background:#242b32"><h2 style="font-size:16px">Development settings</h2>
+<div style="display:flex;justify-content:space-between"><span>Film exposure</span><span style="font-family:monospace;color:#efc27d">0.00 EV</span></div><div style="height:3px;background:#626d78;border-radius:2px"></div>
+<div style="display:flex;justify-content:space-between"><span>Film format</span><span style="color:#d9e0e4">135</span></div><div style="display:flex;justify-content:space-between"><span>Short side</span><span style="font-family:monospace">24 mm</span></div>
+<div style="display:flex;flex-direction:column;gap:18px;border-top:1px solid #424a50;padding-top:20px"><span>Grain</span><span>Halation</span><span>Scatter</span><span>DIR couplers</span></div>
+</aside></div></div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1360,"height":858}}'>
+class Component extends DCLogic { renderVals() { return {}; } }
+</script>
+</body>
+</html>

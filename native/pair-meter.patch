@@ -1,0 +1,40 @@
+--- a/engine/host/main.cpp
++++ b/engine/host/main.cpp
+@@ -513,6 +513,7 @@
+     double vertical = 0, horizontal = 0;
+     double first_ev = 0, second_ev = 0, spacing_mm = 1;
+     std::string first_meter, second_meter;
++    std::optional<double> first_reading, second_reading;
+     DecodeOptions second_decode;
+     LensChoice second_lens;
+     bool second_lens_correction = false;
+@@ -579,8 +580,8 @@
+ }
+ // Both frames at one height, each at its own exposure: scaled so both meter alike (the geometric mean of the
+ // two), which the engine's meter then reads as one roll. The 1 mm between the frames is unexposed film.
+-FloatImage piece(FloatImage a, FloatImage b, const HostDecode& options) {
+-    if (options.pair_layout) return pair_layout::piece(std::move(a), std::move(b), options);
++FloatImage piece(FloatImage a, FloatImage b, const HostDecode& options, Json& report) {
++    if (options.pair_layout) return pair_layout::piece(std::move(a), std::move(b), options, report);
+     a = half_cut(a);
+     b = half_cut(b);
+     const uint32_t h = std::min(a.height, b.height), w = uint32_t(std::lround(double(h) * 18.0 / 24.0));
+@@ -662,6 +663,8 @@
+     options.second_ev = global + optional_number(pr, "second_ev", 0, -5, 5, "second exposure");
+     options.first_meter = optional_string(pr, "first_meter", "");
+     options.second_meter = optional_string(pr, "second_meter", "");
++    if (pr.has("first_reading_ev")) options.first_reading = optional_number(pr, "first_reading_ev", 0, -64, 64, "first meter reading");
++    if (pr.has("second_reading_ev")) options.second_reading = optional_number(pr, "second_reading_ev", 0, -64, 64, "second meter reading");
+     options.first_cut = pr.at("first_cut");
+     options.second_cut = pr.at("second_cut");
+     const Json& source = pr.at("second_decode");
+@@ -880,8 +883,8 @@
+         std::error_code ec2;
+         if (!fs::exists(second, ec2)) throw HostError{"not_found", "the pair's second picture is not there: " + options.pair_second};
+         FloatImage b = second_picture(second, options);
+-        d.frame = pairing::piece(std::move(d.frame), std::move(b), options);
+         Json pair = Json::object();
++        d.frame = pairing::piece(std::move(d.frame), std::move(b), options, pair);
+         pair.set("second", str(options.pair_second));
+         const double across = options.pair_turned ? d.frame.width : d.frame.height;
+         const double along = std::round(across * 18.0 / 24.0);

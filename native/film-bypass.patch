@@ -1,0 +1,122 @@
+--- a/engine/src/core/params.cpp
++++ b/engine/src/core/params.cpp
+@@ -147,6 +147,7 @@
+     {"glare_amount",             "print_render.glare.amount",             F, PRINT, true, 0.0, 30.0, false},
+     // RFC-028's Digital Intermediate, native-only and placed like the rest.
+     // PRINT layer: it replaces the paper and reads the cached negative.
++    {"film_bypass",              "io.film_bypass",                        B, SHOOT, false, 0, 0, false},
+     {"digital_intermediate",     "io.digital_intermediate",               B, PRINT, false, 0, 0, false},
+     {"digital_intermediate_blue_compensation", "io.digital_intermediate_blue_compensation",
+                                                                           B, PRINT, false, 0, 0, false},
+@@ -397,6 +398,7 @@
+     if (path == "io.output_cctf_encoding") return &p.io.output_cctf_encoding;
+     if (path == "io.scan_film") return &p.io.scan_film;
+     if (path == "io.scan_hdr_stretch") return &p.io.scan_hdr_stretch;
++    if (path == "io.film_bypass") return &p.io.film_bypass;
+     if (path == "io.digital_intermediate") return &p.io.digital_intermediate;
+     if (path == "io.digital_intermediate_blue_compensation")
+         return &p.io.digital_intermediate_blue_compensation;
+--- a/engine/src/core/params.hpp
++++ b/engine/src/core/params.hpp
+@@ -522,6 +522,7 @@
+     /// own neutral curve, and written as Cineon-style log. It replaces the
+     /// paper exactly as `scan_film` does, and `scan_film` wins if both are set.
+     /// Ignored for a positive film, which has no mask and no paper.
++    bool film_bypass = false;
+     bool digital_intermediate = false;
+     /// RFC-028 §10: the optional blue-sector correction of the DI's colour
+     /// step. Off by default, by the user's decision of 2026-09-29.
+--- a/engine/src/pipeline/pipeline.hpp
++++ b/engine/src/pipeline/pipeline.hpp
+@@ -806,6 +806,7 @@
+     // --- per-node bodies, in topology order -----------------------------
+     bool node_input_cast(const Image& in, Image& out, std::string& error);
+     bool node_decode_input(const Image& in, Image& out, std::string& error);
++    bool digital_negative(const Image& in, Image& out, Progress* progress, std::string& error);
+     bool node_geometry(const Image& in, Image& out, std::string& error);
+     bool node_auto_exposure(const Image& in, Image& out, std::string& error);
+     bool node_upsample(const Image& in, Image& out, std::string& error);
+--- a/engine/src/pipeline/pipeline.cpp
++++ b/engine/src/pipeline/pipeline.cpp
+@@ -471,8 +471,9 @@
+     // --- the output transfer function's near-identity matrix ---------------
+     {
+         Mat3 m;
+-        if (!colour_->matrix_RGB_to_RGB(params_.io.output_color_space, params_.io.output_color_space,
+-                                        "", m, error)) return false;
++        const auto& src = params_.io.film_bypass ? params_.io.input_color_space : params_.io.output_color_space;
++        if ((!params_.io.film_bypass || src != params_.io.output_color_space) &&
++            !colour_->matrix_RGB_to_RGB(src, params_.io.output_color_space, params_.io.film_bypass ? "CAT02" : "", m, error)) return false;
+         double row[9];
+         transposed(m, row);   // spk_cctf_encode_matrix's convention
+         baked_.output_matrix = gpu_->upload_persistent_f32(row, 9, error);
+@@ -2829,6 +2829,21 @@
+     return plan;
+ }
+ 
++// Without film the negative cache holds the cut, scene-linear decode. Scene
++// masks still operate in source coordinates. No meter, stock or paper is applied.
++bool Pipeline::digital_negative(const Image& in, Image& out, Progress* progress, std::string& error) {
++    struct Reset { Progress*& p; ~Reset() { p = nullptr; } } reset{progress_};
++    progress_ = progress;
++    last_ae_ev_.reset();
++    Image rgb, linear, cut;
++    SPK_NODE(node_input_cast(in, rgb, error));
++    SPK_NODE(node_decode_input(rgb, linear, error));
++    SPK_NODE(node_geometry(linear, cut, error));
++    if (scene_layers_wanted()) { SPK_NODE(node_scene_layers(cut, out, error)); }
++    else out = cut;
++    return true;
++}
++
+ bool Pipeline::run_film_checkpoint(const Image& in, Image& out, Image* restored,
+                                    std::optional<double> cached_ev,
+                                    const std::function<void(const Image&, double)>& observe,
+@@ -2838,6 +2853,7 @@
+         ~Cleanup() { factory = Image{}; progress = nullptr; }
+     } cleanup{factory_exposure_, progress_};
+     if (!built_) { error = "pipeline was not built"; return false; }
++    if (params_.io.film_bypass) return digital_negative(in, out, progress, error);
+     progress_ = progress;
+     if (progress_) { progress_->total_nodes = node_count_; progress_->fired = 0; }
+     constexpr size_t cut = 6;
+@@ -2871,6 +2887,7 @@
+     struct Cleanup { Image& image; ~Cleanup() { image = Image{}; } } cleanup{factory_exposure_};
+ 
+     if (!built_) { error = "pipeline was not built"; return false; }
++    if (params_.io.film_bypass) return digital_negative(in, out, progress, error);
+     progress_ = progress;
+     if (progress_) { progress_->total_nodes = node_count_; progress_->fired = 0; }
+     last_ae_ev_.reset();
+@@ -3075,6 +3092,7 @@
+ bool Pipeline::run_film_striped(const Image& in, Image& out, Progress* progress,
+                                std::string& error) {
+     if (!built_) { error = "pipeline was not built"; return false; }
++    if (params_.io.film_bypass) return digital_negative(in, out, progress, error);
+     progress_ = progress;
+     if (progress_) { progress_->total_nodes = node_count_; progress_->fired = 0; }
+     last_ae_ev_.reset();
+@@ -3134,6 +3152,11 @@
+ bool Pipeline::run_print(const Image& cmy, Image& out, Progress* progress, std::string& error) {
+     if (!built_) { error = "pipeline was not built"; return false; }
+     encode_pending_ = false;
++    if (params_.io.film_bypass) {
++        const bool ok = node_cctf(cmy, out, error);
++        if (progress) progress->done = ok;
++        return ok;
++    }
+     progress_ = progress;
+     if (pixel_size_um_ <= 0.0) {
+         // Every reprint is preceded by the negative that produced its input,
+@@ -3156,6 +3179,11 @@
+                                  std::string& error) {
+     if (!built_) { error = "pipeline was not built"; return false; }
+     encode_pending_ = false;
++    if (params_.io.film_bypass) {
++        const bool ok = node_cctf(cmy, out, error);
++        if (progress) progress->done = ok;
++        return ok;
++    }
+     progress_ = progress;
+     if (pixel_size_um_ <= 0.0) {
+         error = "run_print was called before any run_film, so the film's pixel pitch is unknown";

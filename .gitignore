@@ -1,0 +1,23 @@
+node_modules/
+dist/
+.wrangler/
+.artifact-server.*
+.DS_Store
+._*
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+*.log
+__pycache__/
+*.py[cod]
+.venv/
+test-results/
+playwright-report/
+*.tsbuildinfo
+
+# Keep local screenshots out of the published documentation.
+/designs/previews/desktop.png
+/designs/previews/mobile.png

@@ -1,0 +1,31 @@
+--- a/engine/host/main.cpp
++++ b/engine/host/main.cpp
+@@ -475,4 +475,5 @@
+ };
+ struct HostDecode : DecodeOptions {
++    Json repairs;
+     PairPlacement first_placement, second_placement;
+     bool pair_layout = false, pair_turned = false, double_layout = false;
+@@ -665,4 +666,9 @@
+     for (const auto& kv : decode.fields()) {
+         if (kv.first == "raw_mode") continue;
++        if (kv.first == "repairs") {
++            if (!kv.second.is_array() || kv.second.items().size() > 1000) throw HostError{"bad_request","invalid repair list"};
++            options.repairs = kv.second;
++            continue;
++        }
+         if (kv.first == "white_balance") {
+             const Json& wb = kv.second;
+@@ -780,4 +786,6 @@
+ }
+ 
++#include "repair.hpp"
++
+ Decoded decode_frame(const fs::path& path, const HostDecode& options) {
+     std::error_code ec;
+@@ -814,4 +822,5 @@
+         d.lens = std::move(lens);
+     }
++    for (const Json& fix : options.repairs.items()) repair::heal(d.frame,fix);
+     keystone::correct(d.frame, options.vertical, options.horizontal);
+     if (options.first_cut.is_object()) d.frame = gate_geometry(d.frame, options.first_cut);

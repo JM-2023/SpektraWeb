@@ -1,0 +1,159 @@
+--- a/engine/src/pipeline/pipeline.cpp
++++ b/engine/src/pipeline/pipeline.cpp
+@@ -2112,18 +2112,6 @@
+                          float(kMinilabToeDensityLo / kDiCineonNegativeGamma),
+                          float(kDiCineonNegativeGamma / (kMinilabToeDensityHi - kMinilabToeDensityLo))};
+     if (const char* sw = std::getenv("SPK_MINILAB_TOE_GUARD"); sw && std::string(sw) == "0") lo_guard[4] = 0.0f;
+-#ifndef __APPLE__
+-    // spk_minilab.comp has not been given the guard yet (it needs the print's seven buffers and
+-    // a Vulkan run to hold it to Metal): off Apple the table prints alone, as it did.
+-    const uint32_t meta_table[4] = {meta[0], meta[1], meta[2], meta[3]};
+-    return gpu_->dispatch("spk_minilab", {
+-        gpu::Arg::buf(in.buf), gpu::Arg::buf(di_rows_.chd), gpu::Arg::buf(di_rows_.base),
+-        gpu::Arg::buf(di_rows_.ixs), gpu::Arg::inline_bytes(ep, 6), gpu::Arg::inline_bytes(meta_table, 4),
+-        gpu::Arg::buf(baked_.di_curve_x), gpu::Arg::buf(baked_.di_curve_inv), gpu::Arg::buf(baked_.di_curve_y),
+-        gpu::Arg::buf(minilab_table_), gpu::Arg::inline_bytes(minilab_lo_, 3),
+-        gpu::Arg::inline_bytes(minilab_inv_, 3), gpu::Arg::buf(out.buf)
+-    }, in.pixels(), error);
+-#else
+     return gpu_->dispatch("spk_minilab", {
+         gpu::Arg::buf(in.buf), gpu::Arg::buf(di_rows_.chd), gpu::Arg::buf(di_rows_.base),
+         gpu::Arg::buf(di_rows_.ixs), gpu::Arg::inline_bytes(ep, 6), gpu::Arg::inline_bytes(meta, 6),
+@@ -2134,7 +2122,6 @@
+         gpu::Arg::inline_bytes(pe, 9), gpu::Arg::buf(baked_.print_curve_x),
+         gpu::Arg::buf(baked_.print_curve_inv), gpu::Arg::buf(baked_.print_curve_y)
+     }, in.pixels(), error);
+-#endif
+ }
+ 
+ // The enlarger's filters, as the negative's reading sees them. A filter shift is a
+--- a/engine/src/gpu/vulkan_gpu.cpp
++++ b/engine/src/gpu/vulkan_gpu.cpp
+@@ -83,7 +83,7 @@
+     {"spk_boost", 4, kWorkgroup},
+     {"spk_highlight_headroom", 4, kWorkgroup},
+     {"spk_negative_hue", 8, kWorkgroup},
+-    {"spk_minilab", 13, kWorkgroup},
++    {"spk_minilab", 20, kWorkgroup},
+     {"spk_di_encode", 4, kWorkgroup},
+     {"spk_scene_latitude", 4, kWorkgroup},
+     {"spk_scene_curve", 5, kWorkgroup},
+@@ -233,7 +233,7 @@
+         }
+         if (!physical_) { error = "no Vulkan compute queue"; return false; }
+         storage_range_limit_ = properties_.limits.maxStorageBufferRange;
+-        // The widest kernel's binding count (spk_minilab's 13 since it was ported), not a fixed 8.
++        // The widest kernel's binding count (spk_minilab's 20 with the optical toe guard), not a fixed 8.
+         uint32_t widest = 0;
+         for (const auto& spec : kKernels) widest = std::max(widest, spec.bindings);
+         if (properties_.limits.maxComputeWorkGroupInvocations < kWorkgroup ||
+--- a/engine/src/shaders/vulkan/spk_minilab.comp
++++ b/engine/src/shaders/vulkan/spk_minilab.comp
+@@ -7,7 +7,8 @@
+ //   2. the film's recovered log-positive -- spk_curves' interpolation (Metal interp_channel);
+ //   3. the table, positive -> paper CMY density -- spk_lut3d_trilinear (precise, Metal clamp).
+ // Bindings in the Metal kernel's buffer order: cmy, chd, base, ixs, ep (gain 3, offset 3),
+-// meta {pixels, wavelengths, curve K, table side}, xa, inv, y, lut, lo, inv_span, out.
++// meta {pixels, wavelengths, curve K, table side, print wavelengths, paper K}, xa, inv, y,
++// lut, lo (including toe start and inverse width), inv_span, out, then the optical print tables.
+ layout(local_size_x = 256) in;
+ layout(set = 0, binding = 0, std430) readonly buffer Cmy { float value[]; } cmy;
+ layout(set = 0, binding = 1, std430) readonly buffer Chd { float value[]; } chd;
+@@ -22,6 +23,13 @@
+ layout(set = 0, binding = 10, std430) readonly buffer Lower { float value[]; } lower;
+ layout(set = 0, binding = 11, std430) readonly buffer InverseSpan { float value[]; } inverse_span;
+ layout(set = 0, binding = 12, std430) writeonly buffer Output { float value[]; } output_data;
++layout(set = 0, binding = 13, std430) readonly buffer PrintChd { float value[]; } print_chd;
++layout(set = 0, binding = 14, std430) readonly buffer PrintBase { float value[]; } print_base;
++layout(set = 0, binding = 15, std430) readonly buffer PrintIxs { float value[]; } print_ixs;
++layout(set = 0, binding = 16, std430) readonly buffer PrintExposure { float value[]; } print_exposure;
++layout(set = 0, binding = 17, std430) readonly buffer PaperX { float value[]; } paper_x;
++layout(set = 0, binding = 18, std430) readonly buffer PaperInv { float value[]; } paper_inv;
++layout(set = 0, binding = 19, std430) readonly buffer PaperY { float value[]; } paper_y;
+ 
+ // vulkan_gpu.cpp folds a dispatch past maxComputeWorkGroupCount[0] (65535 on
+ // lavapipe and Intel) into rows of workgroups; this is the 1D index it means.
+@@ -30,21 +38,27 @@
+ }
+ 
+ // spk_curves.comp `interpolate` (Metal `interp_channel`).
+-float interpolate(uint count, uint channel, float value) {
+-    float x0 = x_axis.value[channel];
+-    float x_last = x_axis.value[(count - 1u) * 3u + channel];
+-    if (value <= x0) return y_axis.value[channel];
+-    if (value >= x_last) return y_axis.value[(count - 1u) * 3u + channel];
++float axis_at(bool paper, uint index) {
++    return paper ? paper_x.value[index] : x_axis.value[index];
++}
++float ordinate_at(bool paper, uint index) {
++    return paper ? paper_y.value[index] : y_axis.value[index];
++}
++float interpolate(bool paper, uint count, uint channel, float value) {
++    float x0 = axis_at(paper, channel);
++    float x_last = axis_at(paper, (count - 1u) * 3u + channel);
++    if (value <= x0) return ordinate_at(paper, channel);
++    if (value >= x_last) return ordinate_at(paper, (count - 1u) * 3u + channel);
+     uint lo = 0u, hi = count;
+     while (lo < hi) {
+         uint mid = lo + ((hi - lo) >> 1u);
+-        if (x_axis.value[mid * 3u + channel] <= value) lo = mid + 1u;
++        if (axis_at(paper, mid * 3u + channel) <= value) lo = mid + 1u;
+         else hi = mid;
+     }
+     uint low = lo - 1u;
+-    float fraction = (value - x_axis.value[low * 3u + channel]) * inverse_steps.value[low * 3u + channel];
+-    float y0 = y_axis.value[low * 3u + channel];
+-    float y1 = y_axis.value[(low + 1u) * 3u + channel];
++    float fraction = (value - axis_at(paper, low * 3u + channel)) * (paper ? paper_inv.value[low * 3u + channel] : inverse_steps.value[low * 3u + channel]);
++    float y0 = ordinate_at(paper, low * 3u + channel);
++    float y1 = ordinate_at(paper, (low + 1u) * 3u + channel);
+     return y0 + fraction * (y1 - y0);
+ }
+ 
+@@ -82,7 +96,36 @@
+         float v = metal_fmax0(accumulated[c] * ep.value[c] + ep.value[3u + c]) + 1e-10;
+         v = log(v) * 0.4342944819032518;
+         // 2. the film's recovered positive
+-        positive[c] = interpolate(K, c, v);
++        positive[c] = interpolate(false, K, c, v);
++    }
++
++    // The same optical toe guard as minilab.metal. The threshold is measured
++    // in recovered log-positive; the transition blends optical and table paper densities.
++    float guard_weight = 1.0;
++    vec3 optical = vec3(0.0);
++    if (lower.value[4] > 0.0) {
++        float m = (positive[0] + positive[1] + positive[2]) * (1.0 / 3.0);
++        guard_weight = clamp((m - lower.value[1] - lower.value[3]) * lower.value[4], 0.0, 1.0);
++        if (guard_weight < 1.0) {
++            guard_weight = guard_weight * guard_weight * (3.0 - 2.0 * guard_weight);
++            vec3 exposure = vec3(0.0);
++            for (uint l = 0u; l < meta.value[4]; ++l) {
++                uint k = 3u * l;
++                float density = d0 * print_chd.value[k] + d1 * print_chd.value[k+1u]
++                              + d2 * print_chd.value[k+2u] + print_base.value[l];
++                float t = exp2(-density * 3.321928094887362);
++                for (uint c = 0u; c < 3u; ++c) exposure[c] += t * print_ixs.value[k+c];
++            }
++            for (uint c = 0u; c < 3u; ++c) {
++                float v = log(metal_fmax0(exposure[c] * print_exposure.value[c] + print_exposure.value[3u+c]) + 1e-10) * 0.4342944819032518;
++                v = log(metal_fmax0(exp2(v * 3.321928094887362) * print_exposure.value[6u+c]) + 1e-10) * 0.4342944819032518;
++                optical[c] = interpolate(true, meta.value[5], c, v);
++            }
++        }
++    }
++    if (guard_weight <= 0.0) {
++        for (uint c = 0u; c < 3u; ++c) output_data.value[3u * gid + c] = optical[c];
++        return;
+     }
+ 
+     // 3. spk_lut3d_trilinear
+@@ -112,6 +155,7 @@
+         precise float c10 = lut_data.value[b10 + k0_offset + channel] * u0 + lut_data.value[b10 + k1_offset + channel] * u1;
+         precise float c11 = lut_data.value[b11 + k0_offset + channel] * u0 + lut_data.value[b11 + k1_offset + channel] * u1;
+         precise float result = (c00 * v0 + c01 * v1) * w0 + (c10 * v0 + c11 * v1) * w1;
+-        output_data.value[3u * gid + channel] = result;
++        output_data.value[3u * gid + channel] =
++            guard_weight < 1.0 ? optical[channel] + guard_weight * (result - optical[channel]) : result;
+     }
+ }

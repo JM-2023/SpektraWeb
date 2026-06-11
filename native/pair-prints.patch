@@ -1,0 +1,112 @@
+--- a/engine/host/main.cpp
++++ b/engine/host/main.cpp
+@@ -11,6 +11,8 @@
+ // the macOS app reaches it -- the host is a client of the engine, not a
+ // second implementation of any of it.
+ 
++#include <algorithm>
++#include <array>
+ #include <atomic>
+ #include <chrono>
+ #include <cmath>
+@@ -134,6 +136,9 @@
+ 
+ struct Session {
+     bool product_defaults = false;
++    double pair_spacing = 0;
++    bool pair_swapped = false;
++    Json pair_layers = Json::object();
+     std::string id;
+     spk_session* handle = nullptr;
+     std::string path;
+@@ -801,6 +806,8 @@
+     return handle;
+ }
+ 
++#include "pair-prints.hpp"
++
+ Json open_reply(const Session& s, const Decoded& d, const Json& opened, double open_ms) {
+     Json r = Json::object();
+     r.set("session", str(s.id));
+@@ -808,7 +815,7 @@
+     r.set("height", number(d.frame.height));
+     r.set("kind", str(kind_name(d.probe.kind)));
+     r.set("metadata", metadata_json(d.probe.metadata));
+-    r.set("params", opened.at("params"));
++    r.set("params", pair_prints::reported(s, opened.at("params")));
+     r.set("detected_input", opened.at("detected_input"));
+     r.set("output_color_space", str(s.output_space));
+     Json timings = Json::object();
+@@ -827,7 +834,8 @@
+     Decoded d = decode_frame(path, options);
+     std::string delta;
+     const Json& params = q.params.at("params");
+-    if (params.is_object()) delta = params.dump();
++    Json layers = Json::object();
++    if (params.is_object()) delta = pair_prints::unpack(params, layers).dump();
+     Json opened;
+     double open_ms = 0;
+     spk_session* handle = engine_open(d.frame, delta, opened, open_ms);
+@@ -835,7 +843,10 @@
+     auto s = std::make_shared<Session>();
+     s->handle = handle;
+     s->product_defaults = params.at("product_defaults").as_bool(false);
++    s->pair_layers = std::move(layers);
+     s->path = path_utf8(path);
++    s->pair_spacing = options.pair_second.empty() ? 0 : options.spacing_mm;
++    s->pair_swapped = options.pair_swap;
+     s->width = d.frame.width;
+     s->height = d.frame.height;
+     s->metadata = d.probe.metadata;
+@@ -873,6 +884,8 @@
+         s->handle = handle;
+     }
+     spk_session_release(old);
++    s->pair_spacing = options.pair_second.empty() ? 0 : options.spacing_mm;
++    s->pair_swapped = options.pair_swap;
+     s->width = d.frame.width;
+     s->height = d.frame.height;
+     s->metadata = d.probe.metadata;
+@@ -900,12 +913,15 @@
+     const Json& delta = q.params.at("delta");
+     if (!delta.is_object()) throw HostError{"bad_request", "delta must be an object"};
+     char* reply = nullptr;
+-    const spk_status st = spk_set_params(s->handle, delta.dump().c_str(), &reply);
++    Json layers = s->pair_layers;
++    const Json engine_delta = pair_prints::unpack(delta, layers);
++    const spk_status st = spk_set_params(s->handle, engine_delta.dump().c_str(), &reply);
+     if (st != SPK_OK) { if (reply) spk_string_free(reply); engine_fail(st, "set_params"); }
+     Json out = take_json(reply);
++    s->pair_layers = std::move(layers);
+     s->output_space = output_space_of(out.at("params"));
+     Json r = Json::object();
+-    r.set("params", out.at("params"));
++    r.set("params", pair_prints::reported(*s, out.at("params")));
+     if (out.has("invalidated")) r.set("invalidated", out.at("invalidated"));
+     return r;
+ }
+@@ -916,7 +932,7 @@
+     const spk_status st = spk_get_params(s->handle, &reply);
+     if (st != SPK_OK) engine_fail(st, "get_params");
+     Json r = Json::object();
+-    r.set("params", take_json(reply));
++    r.set("params", pair_prints::reported(*s, take_json(reply)));
+     return r;
+ }
+ 
+@@ -991,6 +1007,7 @@
+         st = spk_render(s->handle, tier.c_str(), &result.r);
+         if (st != SPK_OK) engine_fail(st, "render");
+     }
++    pair_prints::composite(*s, tier.c_str(), result.r);
+     const double render_ms = ms_since(t0);
+     progress_event(*s, progress_id, 0.9, "transform");
+     const auto t1 = Clock::now();
+@@ -1140,6 +1157,7 @@
+     Result result;
+     const spk_status st = spk_render(s->handle, "full", &result.r);
+     if (st != SPK_OK) engine_fail(st, "render full");
++    pair_prints::composite(*s, "full", result.r);
+     progress_event(*s, progress_id, 0.7, "encode");
+     const OutputTransform& t = transform(s->output_space, space);
+     std::vector<float> lin;

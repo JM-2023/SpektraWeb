@@ -1,0 +1,75 @@
+{
+  "items" : [
+    {
+      "feather" : 0,
+      "id" : "A4A9B03B-EA98-4744-895D-E1692FE15C6C",
+      "invert" : false,
+      "madeOn" : {
+        "lensCorrection" : false
+      },
+      "name" : "Sky",
+      "on" : true,
+      "opacity" : 1,
+      "parts" : [
+        {
+          "id" : "0F347790-2BDC-4D27-9EEC-E223E633A8F2",
+          "join" : "add",
+          "kind" : "linear",
+          "linear" : {
+            "a" : {
+              "x" : 0.5,
+              "y" : 0
+            },
+            "b" : {
+              "x" : 0.5,
+              "y" : 0.5
+            }
+          },
+          "on" : true
+        }
+      ],
+      "scene" : {
+        "exposure" : -1,
+        "temperature" : 0,
+        "tint" : 0
+      },
+      "stage" : "scene"
+    },
+    {
+      "feather" : 0,
+      "id" : "4AE25173-1C81-4480-95A7-15F0D83C6AE4",
+      "invert" : false,
+      "madeOn" : {
+        "lensCorrection" : false
+      },
+      "name" : "Gel",
+      "on" : true,
+      "opacity" : 0.8,
+      "parts" : [
+        {
+          "id" : "3A67EC39-4131-4EEF-B4AA-20E07D7BEDBD",
+          "join" : "add",
+          "kind" : "radial",
+          "on" : true,
+          "radial" : {
+            "angle" : 20,
+            "centre" : {
+              "x" : 0.4,
+              "y" : 0.6
+            },
+            "feather" : 0.7,
+            "rx" : 0.2,
+            "ry" : 0.15
+          }
+        }
+      ],
+      "scene" : {
+        "exposure" : 0.4,
+        "temperature" : 60,
+        "tint" : -30
+      },
+      "stage" : "scene"
+    }
+  ],
+  "version" : 1
+}

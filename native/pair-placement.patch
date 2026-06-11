@@ -1,0 +1,81 @@
+--- a/engine/host/main.cpp
++++ b/engine/host/main.cpp
+@@ -138,6 +138,7 @@
+     bool product_defaults = false;
+     double pair_spacing = 0;
+     bool pair_swapped = false;
++    bool pair_turned = false;
+     Json pair_layers = Json::object();
+     std::string id;
+     spk_session* handle = nullptr;
+@@ -467,7 +468,13 @@
+ }
+ 
+ // The decode request: LibRaw's options, and lens correction after it (lens_correct.cpp).
++struct PairPlacement {
++    double scale = 1, x = 0, y = 0;
++    int turns = 0;
++};
+ struct HostDecode : DecodeOptions {
++    PairPlacement first_placement, second_placement;
++    bool pair_layout = false, pair_turned = false;
+     bool lens_correction = false;
+     LensChoice lens;
+     // A film edge's gate (SpektraLab 2's `HostCut`): the engine takes the frame it is handed as the gate,
+@@ -507,6 +514,8 @@
+     return std::exp2(ev + take_json(answer).path("solved_params.exposure_compensation_ev").as_double(0));
+ }
+ 
++#include "pair-placement.hpp"
++
+ // --- a half-frame pair's piece ---------------------------------------------------------
+ namespace pairing {
+ // The centred cut of the half frame's shape, 18 wide by 24 tall.
+@@ -541,6 +550,7 @@
+ // Both frames at one height, each at its own exposure: scaled so both meter alike (the geometric mean of the
+ // two), which the engine's meter then reads as one roll. The 1 mm between the frames is unexposed film.
+ FloatImage piece(FloatImage a, FloatImage b, const HostDecode& options) {
++    if (options.pair_layout) return pair_layout::piece(std::move(a), std::move(b), options);
+     a = half_cut(a);
+     b = half_cut(b);
+     const uint32_t h = std::min(a.height, b.height), w = uint32_t(std::lround(double(h) * 18.0 / 24.0));
+@@ -641,6 +651,10 @@
+             if (!pr.is_object()) throw HostError{"bad_request", "decode.pair must be an object"};
+             options.pair_second = require_string(pr, "second");
+             options.pair_swap = pr.at("swap").as_bool(false);
++            options.pair_layout = pr.has("turned") || pr.has("first_placement") || pr.has("second_placement");
++            options.pair_turned = pr.at("turned").as_bool(false);
++            options.first_placement = pair_layout::read(pr.at("first_placement"));
++            options.second_placement = pair_layout::read(pr.at("second_placement"));
+             options.first_ev = optional_number(pr, "first_ev", 0, -5, 5, "first exposure");
+             options.second_ev = optional_number(pr, "second_ev", 0, -5, 5, "second exposure");
+             options.spacing_mm = optional_number(pr, "spacing_mm", 1, 0.5, 2, "pair spacing");
+@@ -766,7 +780,11 @@
+         d.frame = pairing::piece(std::move(d.frame), std::move(b), options);
+         Json pair = Json::object();
+         pair.set("second", str(options.pair_second));
+-        pair.set("frame_width", number(std::round(double(d.frame.height) * 18.0 / 24.0)));
++        const double across = options.pair_turned ? d.frame.width : d.frame.height;
++        const double along = std::round(across * 18.0 / 24.0);
++        pair.set("frame_width", number(options.pair_turned ? across : along));
++        pair.set("frame_height", number(options.pair_turned ? along : across));
++        pair.set("turned", Json(options.pair_turned));
+         d.pair = std::move(pair);
+     } else if (options.cut_aspect >= 1) {
+         // The largest cut of the gate's shape about the middle, landscape or portrait as the picture is.
+@@ -847,6 +865,7 @@
+     s->path = path_utf8(path);
+     s->pair_spacing = options.pair_second.empty() ? 0 : options.spacing_mm;
+     s->pair_swapped = options.pair_swap;
++    s->pair_turned = options.pair_turned;
+     s->width = d.frame.width;
+     s->height = d.frame.height;
+     s->metadata = d.probe.metadata;
+@@ -886,6 +905,7 @@
+     spk_session_release(old);
+     s->pair_spacing = options.pair_second.empty() ? 0 : options.spacing_mm;
+     s->pair_swapped = options.pair_swap;
++    s->pair_turned = options.pair_turned;
+     s->width = d.frame.width;
+     s->height = d.frame.height;
+     s->metadata = d.probe.metadata;

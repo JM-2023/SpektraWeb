@@ -1,0 +1,393 @@
+--- a/engine/host/image_io.cpp
++++ b/engine/host/image_io.cpp
+@@ -17,6 +17,7 @@
+ #include "stb_image.h"
+ #include "tiff_ifd.hpp"
+ #include "white_balance.hpp"
++#include "input-color.hpp"
+ 
+ namespace spkhost {
+ 
+@@ -59,7 +60,7 @@
+     static const char* raw_exts[] = {".arw", ".nef", ".nrw", ".cr2", ".cr3", ".crw", ".raf", ".dng",
+                                      ".orf", ".rw2", ".pef", ".srw", ".3fr", ".iiq", ".erf", ".mos",
+                                      ".mrw", ".x3f", ".raw", ".rwl", ".srf", ".sr2", ".kdc", ".dcr",
+-                                     ".mef", ".fff", ".gpr"};
++                                     ".mef", ".fff", ".gpr", ".ari", ".bay", ".k25"};
+     const std::string ext = lower_ext(path);
+     for (const char* r : raw_exts) if (ext == r) return FileKind::Raw;
+     std::FILE* f = open_file(path, "rb");
+@@ -357,6 +358,8 @@
+     std::vector<float> rgb;   // 3 channels
+     uint32_t codes = 0;       // 256 / 65536 for integer sources, 0 for float
+     std::vector<uint8_t> icc;
++    bool png = false;
++    uint8_t primaries=0, transfer=0;
+     Metadata meta;
+ };
+ 
+@@ -612,7 +615,10 @@
+     for (auto& p : icc_parts) icc.insert(icc.end(), p.second.begin(), p.second.end());
+ }
+ 
+-static void png_chunks(const std::vector<uint8_t>& f, std::vector<uint8_t>& icc, Metadata& meta) {
++static void png_chunks(const std::vector<uint8_t>& f, std::vector<uint8_t>& icc, Metadata& meta, uint8_t& primaries, uint8_t& transfer) {
++    bool srgb = false, custom = false;
++    double exponent = 0;
++    png_colour::Chromaticities points{.3127,.3290, .6400,.3300, .3000,.6000, .1500,.0600};
+     size_t i = 8;
+     while (i + 12 <= f.size()) {
+         const uint32_t len = be32(&f[i]);
+@@ -627,6 +633,16 @@
+                 char* data = stbi_zlib_decode_malloc(reinterpret_cast<const char*>(body + name + 2), int(len - name - 2), &got);
+                 if (data) { icc.assign(data, data + got); std::free(data); }
+             }
++        } else if (len == 4 && std::memcmp(type, "cICP", 4) == 0 && body[2] == 0 && body[3] == 1) {
++            primaries = body[0]; transfer = body[1];
++        } else if (len == 1 && std::memcmp(type, "sRGB", 4) == 0) {
++            srgb = true;
++        } else if (len == 4 && std::memcmp(type, "gAMA", 4) == 0 && be32(body) > 0) {
++            exponent = 100000.0 / be32(body);
++            custom = true;
++        } else if (len == 32 && std::memcmp(type, "cHRM", 4) == 0) {
++            for (size_t j=0; j<points.size(); ++j) points[j] = be32(body+4*j)/100000.0;
++            custom = true;
+         } else if (std::memcmp(type, "eXIf", 4) == 0) {
+             TiffBytes t(body, len);
+             uint32_t ifd0;
+@@ -636,11 +652,12 @@
+         }
+         i += 12 + len;
+     }
++    if (icc.empty() && !srgb && custom) icc = png_colour::profile(exponent, points);
+ }
+ 
+ static bool decode_stb(const std::vector<uint8_t>& f, FileKind kind, Raster& out, bool header_only, std::string& error) {
+     if (kind == FileKind::Jpeg) jpeg_segments(f, out.icc, out.meta);
+-    else png_chunks(f, out.icc, out.meta);
++    else { out.png = true; png_chunks(f, out.icc, out.meta, out.primaries, out.transfer); }
+     int w = 0, h = 0, comp = 0;
+     if (!stbi_info_from_memory(f.data(), int(f.size()), &w, &h, &comp)) {
+         error = std::string("image header unreadable: ") + stbi_failure_reason();
+@@ -672,16 +689,25 @@
+     return decode_stb(file, kind, out, header_only, error);
+ }
+ 
+-static RgbSpace raster_space(const Raster& r, std::string* note) {
++static RgbSpace raster_space(Raster& r, std::string* note) {
++    if (r.png && (r.transfer == 16 || r.transfer == 18)) {
++        hdr_input::convert(r.rgb, r.codes, r.primaries, r.transfer);
++        r.codes = 0;
++        return linear_prophoto_space();
++    }
+     if (!r.icc.empty()) {
+         RgbSpace s;
+         std::string why;
+         if (parse_icc(r.icc, s, why)) return s;
++        if (png_colour::convert_profile(r.icc, r.rgb, r.codes)) {
++            r.codes = 0;
++            return linear_prophoto_space();
++        }
+         if (note) *note = "embedded ICC profile ignored (" + why + "); assumed sRGB";
+         return srgb_space();
+     }
+     // An untagged deep TIFF is linear ProPhoto (the macOS decoder's rule).
+-    if (r.codes != 256) return linear_prophoto_space();
++    if (!r.png && r.codes != 256) return linear_prophoto_space();
+     return srgb_space();
+ }
+ 
+@@ -768,6 +794,21 @@
+         out.width = raw->imgdata.sizes.width;
+         out.height = raw->imgdata.sizes.height;
+         oriented_size(out.width, out.height, out.metadata.orientation);
++        // spkraw-host --crop camera operates in unturned sensor coordinates.
++        const auto& sz = raw->imgdata.sizes;
++        const auto& c = sz.raw_inset_crops[0];
++        const int x = int(c.cleft) - sz.left_margin, y = int(c.ctop) - sz.top_margin;
++        const int w = c.cwidth, h = c.cheight;
++        if (c.cleft != 0xffff && w > 0 && h > 0 && x >= 0 && y >= 0 &&
++            x+w <= sz.width && y+h <= sz.height && (w != sz.width || h != sz.height) &&
++            sz.pixel_aspect == 1) {
++            const uint32_t sx = (sz.flip & 1) ? sz.width-x-w : x;
++            const uint32_t sy = (sz.flip & 2) ? sz.height-y-h : y;
++            const bool turns = (sz.flip & 4) != 0;
++            out.width = turns ? h : w;
++            out.height = turns ? w : h;
++            out.sensor_crop = {turns ? sy : sx, turns ? sx : sy, out.width, out.height};
++        }
+         return true;
+     }
+     Raster r;
+@@ -803,12 +844,22 @@
+             }
+         }
+         const bool ok = options.raw_mode == "headroom"
+-                            ? spk::io::decode_raw_headroom_wb(path, custom_wb ? &mul : nullptr, decoded, error)
++                            ? spk::io::decode_raw_headroom(path, custom_wb ? &mul : nullptr, decoded, error)
+                             : spk::io::decode_raw_compatible(path, custom_wb ? &mul : nullptr, decoded, error);
+         if (!ok) return false;
+         out.width = decoded.width;
+         out.height = decoded.height;
+         out.rgb = std::move(decoded.rgb);   // LibRaw already applied the flip
++        if (probe.sensor_crop) {
++            const auto [x,y,w,h] = *probe.sensor_crop;
++            if (x+w <= out.width && y+h <= out.height) {
++                for (size_t row=0; row<h; ++row)
++                    std::memmove(out.rgb.data()+row*w*3, out.rgb.data()+((y+row)*out.width+x)*3,
++                                 size_t(w)*3*sizeof(float));
++                out.rgb.resize(size_t(w)*h*3);
++                out.width=w; out.height=h;
++            }
++        }
+         if (calibration) *calibration = decoded.metadata;
+         if (options.source_reference) {
+             const float gain = float(std::exp2(probe.metadata.baseline_ev + options.reference_offset));
+--- a/engine/host/CMakeLists.txt
++++ b/engine/host/CMakeLists.txt
+@@ -15,7 +15,7 @@
+     "${CMAKE_CURRENT_SOURCE_DIR}/../include"
+     "${CMAKE_CURRENT_SOURCE_DIR}/../src"
+     "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/stb")
+-target_link_libraries(spektralab-host PRIVATE spk_image_io spk_libraw spektralab_engine spektralab_core)
++target_link_libraries(spektralab-host PRIVATE spk_image_io spk_libraw spektralab_engine spektralab_core lcms2 z)
+ # Lens correction at decode (lens_correct.cpp), with lensfun (Linux). Off by default: lensfun is a shared
+ # library (and glib), and the staged host otherwise needs only glibc and a Vulkan loader. Without it the
+ # host refuses decode.lens_correction as before.
+--- a/engine/host/main.cpp
++++ b/engine/host/main.cpp
+@@ -497,6 +497,7 @@
+     Json repairs;
+     PairPlacement first_placement, second_placement;
+     bool pair_layout = false, pair_turned = false, double_layout = false;
++    uint32_t export_long_edge = 0;
+     Json base_marks;
+     bool lens_correction = false;
+     LensChoice lens;
+@@ -545,6 +546,16 @@
+ }
+ 
+ #include "base-watermarks.hpp"
++void scale_export_input(FloatImage& frame, double factor) {
++    if (factor >= 1) return;
++    const auto pixels = [&](uint32_t n) { return uint32_t(std::max(1l, std::lround(n * factor))); };
++    const uint32_t w=pixels(frame.width), h=pixels(frame.height);
++    std::vector<float> scaled;
++    resize_area(frame.rgb.data(), frame.width, frame.height, 3, w, h, scaled);
++    frame.rgb.swap(scaled);
++    frame.width=w; frame.height=h;
++}
++
+ #include "pair-placement.hpp"
+ 
+ // --- a half-frame pair's piece ---------------------------------------------------------
+@@ -580,8 +591,8 @@
+ }
+ // Both frames at one height, each at its own exposure: scaled so both meter alike (the geometric mean of the
+ // two), which the engine's meter then reads as one roll. The 1 mm between the frames is unexposed film.
+-FloatImage piece(FloatImage a, FloatImage b, const HostDecode& options, Json& report) {
+-    if (options.pair_layout) return pair_layout::piece(std::move(a), std::move(b), options, report);
++FloatImage piece(FloatImage a, FloatImage b, const HostDecode& options, Json& report, double export_scale) {
++    if (options.pair_layout) return pair_layout::piece(std::move(a), std::move(b), options, report, export_scale);
+     a = half_cut(a);
+     b = half_cut(b);
+     const uint32_t h = std::min(a.height, b.height), w = uint32_t(std::lround(double(h) * 18.0 / 24.0));
+@@ -695,6 +706,12 @@
+         throw HostError{"bad_request", "decode.raw_mode must be compatible16 or headroom"};
+     for (const auto& kv : decode.fields()) {
+         if (kv.first == "lcp") { options.lcp=local_lens::read(kv.second); continue; }
++        if (kv.first == "export_long_edge") {
++            const double edge = optional_number(decode, "export_long_edge", 0, 1, 1000000, "export decode long edge");
++            if (edge != std::floor(edge)) throw HostError{"bad_request", "export_long_edge must be a whole pixel count"};
++            options.export_long_edge = static_cast<uint32_t>(edge);
++            continue;
++        }
+         if (kv.first == "base_marks") { options.base_marks=kv.second; continue; }
+         if (kv.first == "raw_mode") continue;
+         if (kv.first == "repairs") {
+@@ -798,7 +815,7 @@
+     Json pair = Json();   // a half-frame pair's piece (null: not a pair)
+ };
+ 
+-FloatImage second_picture(const fs::path& path, const HostDecode& options) {
++FloatImage second_picture(const fs::path& path, const HostDecode& options, double export_scale) {
+     FloatImage frame;
+     Probe info;
+     std::string error;
+@@ -810,6 +827,7 @@
+         lens_correct(frame, m.make, m.model, options.second_lens, m.lens, m.focal_mm.value_or(0),
+                      m.aperture.value_or(0), applied, error);
+     }
++    scale_export_input(frame, export_scale);
+     if (options.second_cut.is_object()) {
+         const auto& cut = options.second_cut;
+         keystone::correct(frame, optional_number(cut, "vertical", 0, -30, 30, "perspective"),
+@@ -861,6 +879,11 @@
+         d.lens = std::move(lens);
+     }
+     for (const Json& fix : options.repairs.items()) repair::heal(d.frame,fix);
++    const double export_scale = options.export_long_edge
++        ? std::min(1.0, double(options.export_long_edge) / std::max(d.frame.width, d.frame.height)) : 1.0;
++    // A modern piece sizes each exposure from its own crop, zoom and output hole.
++    const double single_scale = (options.double_layout || options.pair_layout) ? 1. : export_scale;
++    scale_export_input(d.frame, single_scale);
+     keystone::correct(d.frame, options.vertical, options.horizontal);
+     if (options.first_cut.is_object()) d.frame = gate_geometry(d.frame, options.first_cut);
+     if (!options.double_second.empty()) {
+@@ -868,8 +891,8 @@
+         const fs::path second = utf8_path(options.double_second);
+         std::error_code ec3;
+         if (!fs::exists(second, ec3)) throw HostError{"not_found", "the double exposure's second picture is not there: " + options.double_second};
+-        FloatImage b = second_picture(second, options);
++        FloatImage b = second_picture(second, options, single_scale);
+-        d.frame = options.double_layout ? pair_layout::double_exposure(std::move(d.frame), std::move(b), options)
++        Json dbl = Json::object();
++        d.frame = options.double_layout ? pair_layout::double_exposure(std::move(d.frame), std::move(b), options, dbl)
+                      : pairing::added(std::move(d.frame), std::move(b), options.double_balance);
+-        Json dbl = Json::object();
+         dbl.set("second", str(options.double_second));
+@@ -882,9 +905,9 @@
+         const fs::path second = utf8_path(options.pair_second);
+         std::error_code ec2;
+         if (!fs::exists(second, ec2)) throw HostError{"not_found", "the pair's second picture is not there: " + options.pair_second};
+-        FloatImage b = second_picture(second, options);
++        FloatImage b = second_picture(second, options, single_scale);
+         Json pair = Json::object();
+-        d.frame = pairing::piece(std::move(d.frame), std::move(b), options, pair);
++        d.frame = pairing::piece(std::move(d.frame), std::move(b), options, pair, export_scale);
+         pair.set("second", str(options.pair_second));
+         const double across = options.pair_turned ? d.frame.width : d.frame.height;
+         const double along = std::round(across * 18.0 / 24.0);
+@@ -1328,7 +1351,16 @@
+ Json m_overscan_geometry(const Request& q) {
+     auto s = find_session(q.params);
+     char* reply = nullptr;
+-    const spk_status st = spk_overscan_geometry(s->handle, &reply);
++    spk_status st;
++    if (q.params.has("frame_width") || q.params.has("frame_height")) {
++        const auto width = q.params.at("frame_width").as_int(0);
++        const auto height = q.params.at("frame_height").as_int(0);
++        if (width < 1 || height < 1 || width > 1000000 || height > 1000000)
++            throw HostError{"bad_request", "Invalid overscan frame dimensions"};
++        st = spk_overscan_geometry_for(s->handle, width, height, &reply);
++    } else {
++        st = spk_overscan_geometry(s->handle, &reply);
++    }
+     if (st != SPK_OK) engine_fail(st, "overscan_geometry");
+     return take_json(reply);
+ }
+--- a/engine/host/image_io.hpp
++++ b/engine/host/image_io.hpp
+@@ -47,6 +47,7 @@
+     FileKind kind = FileKind::Unknown;
+     uint32_t width = 0, height = 0;   // as displayed (orientation applied)
+     Metadata metadata;
++    std::optional<std::array<uint32_t, 4>> sensor_crop;
+ };
+ bool probe_file(const std::filesystem::path& path, Probe& out, std::string& error);
+ 
+--- a/engine/include/spektralab/spk_engine.h
++++ b/engine/include/spektralab/spk_engine.h
+@@ -336,6 +336,7 @@
+  * film's order (s0,t0), (s1,t0), (s1,t1), (s0,t1). Normalised, so the same
+  * quads hold at every tier. Never renders. */
+ spk_status spk_overscan_geometry(spk_session* session, char** out_json);
++spk_status spk_overscan_geometry_for(spk_session* session, uint32_t w, uint32_t h, char** out_json);
+ 
+ /* API-SPEC §24 (2026-11-15): the film-edge formats this engine knows, its own
+  * table (`kFormats`, `kCine` in overscan.cpp), with no session: `formats`, one
+--- a/engine/src/pipeline/engine.cpp
++++ b/engine/src/pipeline/engine.cpp
+@@ -2448,12 +2448,23 @@
+ }
+ 
+ spk_status spk_overscan_geometry(spk_session* session, char** out_json) {
++    return spk_overscan_geometry_for(session, 0, 0, out_json);
++}
++
++spk_status spk_overscan_geometry_for(spk_session* session, uint32_t w, uint32_t h, char** out_json) {
+     if (!session || !out_json) { g_error = "session or out_json is null"; return SPK_ERR_INVALID_ARG; }
+     std::lock_guard<std::mutex> guard(session->lock);
+     g_error.clear();
+     Json reply;
+     std::string parse_error;
+-    const std::string text = session->pipeline ? session->pipeline->overscan_geometry_json() : std::string("{\"valid\":false}");
++    std::string text = "{\"valid\":false}";
++    if (session->pipeline) {
++        if (w && h) {
++            if (!session->pipeline->measure_overscan(w, h, text, g_error)) return SPK_ERR_USER;
++        } else {
++            text = session->pipeline->overscan_geometry_json();
++        }
++    }
+     if (!Json::parse(text, reply, parse_error)) { g_error = "overscan geometry: " + parse_error; return SPK_ERR_INTERNAL; }
+     *out_json = dup_json(reply);
+     return SPK_OK;
+--- a/engine/src/pipeline/pipeline.hpp
++++ b/engine/src/pipeline/pipeline.hpp
+@@ -421,6 +421,7 @@
+     // `set_source_long_edge`.
+     void overscan_frame(uint32_t& frame_w, uint32_t& frame_h) const;
+     std::string overscan_geometry_json() const;
++    bool measure_overscan(uint32_t w, uint32_t h, std::string& json, std::string& error) const;
+     // API-SPEC §24: the engine's film-edge format table, as `spk_overscan_formats` returns it.
+     static std::string overscan_formats_json();
+     bool set_overscan_frame(uint32_t frame_w, uint32_t frame_h, std::string& error);
+@@ -820,6 +821,8 @@
+     bool overscan_wanted() const;
+     double overscan_gate_long_mm() const;
+     bool overscan_layout(uint32_t frame_w, uint32_t frame_h, std::string& error);
++    bool overscan_layout(uint32_t w, uint32_t h, double pitch, OverscanLayout& layout, std::string& error) const;
++    std::string overscan_geometry_json(const OverscanLayout& layout) const;
+     void overscan_params_block(std::vector<float>& P) const;
+     bool node_overscan(const Image& in, Image& out, std::string& error);
+     bool node_overscan_film_present(const Image& in, Image& out, std::string& error);
+--- a/engine/src/pipeline/overscan.cpp
++++ b/engine/src/pipeline/overscan.cpp
+@@ -957,6 +957,20 @@
+ }
+ 
+ bool Pipeline::overscan_layout(uint32_t frame_w, uint32_t frame_h, std::string& error) {
++    return overscan_layout(frame_w, frame_h, pixel_size_um_ / 1000., overscan_, error);
++}
++
++// A size query must leave the last rendered tier and registration untouched.
++bool Pipeline::measure_overscan(uint32_t w, uint32_t h, std::string& json, std::string& error) const {
++    OverscanLayout measure;
++    if (overscan_wanted() && !overscan_layout(w, h, overscan_gate_long_mm() / std::max(w,h), measure, error))
++        return false;
++    json = overscan_geometry_json(measure);
++    return true;
++}
++
++bool Pipeline::overscan_layout(uint32_t frame_w, uint32_t frame_h, double pitch, OverscanLayout& L,
++                               std::string& error) const {
+     const OverscanParams& o = params_.film_render.overscan;
+     const Format* fmt = find_format(o.format);
+     if (!fmt) { error = "overscan: unknown format '" + o.format + "' (" + kFormatNames + ")"; return false; }
+@@ -1004,12 +1018,11 @@
+             return false;
+         }
+     }
+-    OverscanLayout& L = overscan_;
+     L = OverscanLayout{};
+     L.format = fmt->name;
+     const Cine* cine = find_cine(fmt);                     // API-SPEC §24; null on every other format
+     const double small = cine_small(cine);
+-    L.px = pixel_size_um_ / 1000.0;
++    L.px = pitch;
+     L.frame_w = frame_w;
+     L.frame_h = frame_h;
+     const double img_w = frame_w * L.px, img_h = frame_h * L.px;
+@@ -3026,7 +3039,10 @@
+ // canvas (0..1, so they hold at every tier), in the order the film sees them:
+ // (s0, t0), (s1, t0), (s1, t1), (s0, t1). One gate, or two for a pair.
+ std::string Pipeline::overscan_geometry_json() const {
+-    const OverscanLayout& L = overscan_;
++    return overscan_geometry_json(overscan_);
++}
++
++std::string Pipeline::overscan_geometry_json(const OverscanLayout& L) const {
+     if (!overscan_wanted() || !L.valid || L.canvas_w == 0 || L.canvas_h == 0) return "{\"valid\":false}";
+     char buf[256];
+     std::string s = "{\"valid\":true";

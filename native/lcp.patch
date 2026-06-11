@@ -1,0 +1,77 @@
+--- a/engine/host/main.cpp
++++ b/engine/host/main.cpp
+@@ -491,7 +491,9 @@
+     int turns = 0;
+     bool flipped = false, hidden = false;
+ };
++namespace local_lens { struct Model; }
+ struct HostDecode : DecodeOptions {
++    std::shared_ptr<const local_lens::Model> lcp,second_lcp;
+     Json repairs;
+     PairPlacement first_placement, second_placement;
+     bool pair_layout = false, pair_turned = false, double_layout = false;
+@@ -648,6 +650,8 @@
+     return x;
+ }
+ 
++#include "lcp.hpp"
++
+ HostDecode decode_options(const Json& decode);
+ 
+ void read_composition(const Json& pr, HostDecode& options) {
+@@ -663,12 +667,13 @@
+     const Json& source = pr.at("second_decode");
+     if (source.is_object()) {
+         Json only = Json::object();
+-        for (const char* key : {"white_balance", "raw_mode", "raw_exposure_treatment", "lens", "lens_correction"})
++        for (const char* key : {"white_balance", "raw_mode", "raw_exposure_treatment", "lens", "lens_correction", "lcp"})
+             if (source.has(key)) only.set(key, source.at(key));
+         const auto next = decode_options(only);
+         options.second_decode = next;
+         options.second_lens = next.lens;
+         options.second_lens_correction = next.lens_correction;
++        options.second_lcp = next.lcp;
+     }
+     const Json& wb = pr.at("second_wb");
+     if (wb.is_object()) {
+@@ -686,6 +691,7 @@
+     if (options.raw_mode != "compatible16" && options.raw_mode != "headroom")
+         throw HostError{"bad_request", "decode.raw_mode must be compatible16 or headroom"};
+     for (const auto& kv : decode.fields()) {
++        if (kv.first == "lcp") { options.lcp=local_lens::read(kv.second); continue; }
+         if (kv.first == "base_marks") { options.base_marks=kv.second; continue; }
+         if (kv.first == "raw_mode") continue;
+         if (kv.first == "repairs") {
+@@ -794,7 +800,8 @@
+     Probe info;
+     std::string error;
+     if (!decode_linear_prophoto(path, options.second_decode, frame, info, error)) throw HostError{"decode_failed", error};
+-    if (options.second_lens_correction && info.kind == FileKind::Raw) {
++    if(options.second_lcp) local_lens::apply(frame,*options.second_lcp,info.metadata.orientation);
++    else if (options.second_lens_correction && info.kind == FileKind::Raw) {
+         const auto& m = info.metadata;
+         LensApplied applied;
+         lens_correct(frame, m.make, m.model, options.second_lens, m.lens, m.focal_mm.value_or(0),
+@@ -822,7 +829,12 @@
+         if (error.rfind(prefix, 0) == 0) throw HostError{"unsupported", error.substr(prefix.size())};
+         throw HostError{"decode_failed", error};
+     }
+-    if (options.lens_correction) {
++    if (options.lcp) {
++        const double zoom=local_lens::apply(d.frame,*options.lcp,d.probe.metadata.orientation);
++        Json lens=Json::object();
++        lens.set("applied",Json(true));lens.set("model",str(options.lcp->name));lens.set("source",str("LCP"));lens.set("zoom",number(zoom));
++        d.lens=std::move(lens);
++    } else if (options.lens_correction) {
+         // A photo that cannot be corrected still opens, uncorrected; the reply says why.
+         const Metadata& m = d.probe.metadata;
+         LensApplied a;
+@@ -1120,7 +1132,7 @@
+     const auto session=find_session(q.params);
+     const Json& supplied=q.params.at("decode");
+     Json safe=Json::object();
+-    for(const char* key:{"raw_mode","white_balance","raw_exposure_treatment","lens_correction","lens"})
++    for(const char* key:{"raw_mode","white_balance","raw_exposure_treatment","lens_correction","lens","lcp"})
+         if(supplied.has(key))safe.set(key,supplied.at(key));
+     const std::string kind=require_string(q.params,"kind");
+     if(kind!="dust" && kind!="scratches")throw HostError{"bad_request","Unknown repair finder."};

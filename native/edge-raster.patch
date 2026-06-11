@@ -1,0 +1,22 @@
+--- a/engine/src/pipeline/edge_raster.cpp
++++ b/engine/src/pipeline/edge_raster.cpp
+@@ -199,13 +199,17 @@
+             const double dy = std::min(double(y + 1), y1) - std::max(double(y), y0);
+             const double xnext = x + dxdy * dy;
+             const double d = dy * dir;
+-            const double xa = std::min(x, xnext), xb = std::max(x, xnext);
++            // Repeated floating-point edge steps can finish a fraction of an
++            // ulp outside the clipped scanline, particularly on a turned film
++            // strip. Keep both integration endpoints on this row before floor.
++            const double xa = std::clamp(std::min(x, xnext), 0.0, double(bw));
++            const double xb = std::clamp(std::max(x, xnext), 0.0, double(bw));
+             const double xaf = std::floor(xa);
+             const int xai = int(xaf);
+             const double xbc = std::ceil(xb);
+             const int xbi = int(xbc);
+             if (xbi <= xai + 1) {
+-                const double xmf = 0.5 * (x + xnext) - xaf;
++                const double xmf = 0.5 * (xa + xb) - xaf;
+                 row[xai] += float(d - d * xmf);
+                 row[xai + 1] += float(d * xmf);
+             } else {

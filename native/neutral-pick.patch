@@ -1,0 +1,301 @@
+--- a/engine/src/io/raw_decoder.cpp
++++ b/engine/src/io/raw_decoder.cpp
+@@ -112,4 +112,8 @@
+         sizes.pixel_aspect};
+     metadata.raw_flip = sizes.flip;
++    metadata.colour_channels = data.idata.colors;
++    for (unsigned row = 0; row < 3; ++row)
++        for (unsigned col = 0; col < 3; ++col)
++            metadata.camera_from_xyz[row * 3 + col] = color.cam_xyz[row][col];
+     metadata.as_shot_wb_applied = color.as_shot_wb_applied != 0;
+     metadata.black = color.black;
+@@ -165,4 +169,17 @@
+     return true;
+ }
++
++class CompatibleLibRaw final : public LibRaw {
++public:
++    CompatibleLibRaw() : LibRaw(LIBRAW_OPTIONS_NO_DATAERR_CALLBACK) {}
++    std::array<float, 12> matrix{};
++protected:
++    void convert_to_rgb_loop(float out_cam[3][4]) override {
++        if (!libraw_internal_data.internal_output_params.raw_color && imgdata.idata.colors == 3)
++            for (int row = 0; row < 3; ++row)
++                for (int col = 0; col < 4; ++col) matrix[row * 4 + col] = out_cam[row][col];
++        LibRaw::convert_to_rgb_loop(out_cam);
++    }
++};
+ 
+ class HeadroomLibRaw final : public LibRaw {
+@@ -223,5 +240,5 @@
+         }
+         // LibRaw carries substantial metadata; keep it off the Windows stack.
+-        auto raw = std::make_unique<LibRaw>(LIBRAW_OPTIONS_NO_DATAERR_CALLBACK);
++        auto raw = std::make_unique<CompatibleLibRaw>();
+         configure_compatible(raw->imgdata.params);
+         if (user_mul) {
+@@ -285,4 +302,5 @@
+         decoded.metadata.postprocess_black = color.black;
+         decoded.metadata.postprocess_maximum = color.maximum;
++        decoded.metadata.camera_to_output = raw->matrix;
+ 
+         // This also performs LibRaw's final orientation and identity gamma
+--- a/engine/src/io/raw_decoder.hpp
++++ b/engine/src/io/raw_decoder.hpp
+@@ -31,4 +31,6 @@
+     RawSourceSizes sizes_before_postprocess;
+     int raw_flip = 0;
++    int colour_channels = 0;
++    std::array<float, 9> camera_from_xyz{};
+     std::array<float, 4> camera_whitebalance{};
+     // scale_colors() replaces daylight pre_mul with the selected WB and
+--- a/engine/host/white_balance.hpp
++++ b/engine/host/white_balance.hpp
+@@ -20,4 +20,5 @@
+ 
+ class LibRaw;
++namespace spk::io { struct RawMetadata; }
+ 
+ namespace spkhost {
+@@ -31,3 +32,10 @@
+                      std::string& error);
+ 
++// Undo only the source decoder's matrix and chosen WB on an unclipped neutral
++// patch. No film/print/postprocess pixels are used. Same single-D65-camera-matrix
++// approximation as multipliers_for(), without reopening or retaining LibRaw.
++bool neutral_temperature_tint(const spk::io::RawMetadata& metadata,
++                              const std::array<double, 3>& linear_prophoto,
++                              double& temperature_k, double& tint, std::string& error);
++
+ }  // namespace spkhost
+--- a/engine/host/white_balance.cpp
++++ b/engine/host/white_balance.cpp
+@@ -1,3 +1,4 @@
+ #include "white_balance.hpp"
++#include "io/raw_decoder.hpp"
+ 
+ #include <algorithm>
+@@ -108,4 +109,40 @@
+ }
+ 
++bool neutral_temperature_tint(const spk::io::RawMetadata& metadata,
++                              const std::array<double, 3>& rgb,
++                              double& temperature, double& tint, std::string& error) {
++    double output[9], camera[9], inv_output[9], inv_camera[9];
++    for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) {
++        output[r * 3 + c] = metadata.camera_to_output[r * 4 + c];
++        camera[r * 3 + c] = metadata.camera_from_xyz[r * 3 + c];
++    }
++    if (metadata.colour_channels != 3 || !invert3(output, inv_output) || !invert3(camera, inv_camera)) {
++        error = "neutral pick: this RAW has no invertible three-colour camera calibration"; return false;
++    }
++    const double scale = metadata.white_balance_exposure_restore;
++    if (!(scale > 0) || !std::isfinite(scale)) { error = "neutral pick: invalid RAW scale"; return false; }
++    double neutral[3];
++    for (int r = 0; r < 3; ++r) {
++        double v = 0;
++        for (int c = 0; c < 3; ++c) v += inv_output[r * 3 + c] * rgb[c] / scale;
++        const double wb = metadata.post_scale_pre_mul[r];
++        if (!std::isfinite(v) || v <= .0001 || v >= .995 || !std::isfinite(wb) || !(wb > 0)) {
++            error = "neutral pick: choose a neutral patch away from clipped highlights and deep shadows"; return false;
++        }
++        neutral[r] = v / wb;
++    }
++    double xyz[3];
++    for (int r = 0; r < 3; ++r)
++        xyz[r] = inv_camera[r * 3] * neutral[0] + inv_camera[r * 3 + 1] * neutral[1] + inv_camera[r * 3 + 2] * neutral[2];
++    const double total = xyz[0] + xyz[1] + xyz[2];
++    if (!(total > 0) || xyz[1] <= 0) { error = "neutral pick: invalid neutral chromaticity"; return false; }
++    double t, g;
++    xy_to_temperature_tint(xyz[0] / total, xyz[1] / total, t, g);
++    if (!std::isfinite(t) || !std::isfinite(g) || t < 2000 || t > 50000 || g < -150 || g > 150) {
++        error = "neutral pick: selected colour is outside the supported RAW white-balance range"; return false;
++    }
++    temperature = t; tint = g; return true;
++}
++
+ bool as_shot_temperature_tint(const LibRaw& raw, double& temperature, double& tint) {
+     double m[9], inv[9];
+--- a/engine/host/image_io.hpp
++++ b/engine/host/image_io.hpp
+@@ -105,3 +105,5 @@
+ void to_linear_prophoto(const RgbSpace& space, std::vector<float>& rgb);
+ 
++void prophoto_preview(const std::vector<float>& rgb, std::vector<uint8_t>& out);
++
+ }  // namespace spkhost
+--- a/engine/host/image_io.cpp
++++ b/engine/host/image_io.cpp
+@@ -843,4 +843,8 @@
+ }
+ 
++void prophoto_preview(const std::vector<float>& rgb, std::vector<uint8_t>& out) {
++    to_rgba8_srgb(linear_prophoto_space(), rgb, 0, out);
++}
++
+ static void fit_long_edge(uint32_t w, uint32_t h, uint32_t long_edge, uint32_t& dw, uint32_t& dh) {
+     dw = w; dh = h;
+--- a/engine/host/main.cpp
++++ b/engine/host/main.cpp
+@@ -35,4 +35,6 @@
+ #include "json.hpp"
+ #include "output.hpp"
++#include "white_balance.hpp"
++#include "io/raw_decoder.hpp"
+ #include "platform.hpp"
+ #include "spektralab/spk_engine.h"
+@@ -133,5 +135,12 @@
+ // --- state ---------------------------------------------------------------------
+ 
++struct NeutralSource {
++    int width = 0, height = 0;
++    std::vector<float> rgb;
++    spk::io::RawMetadata calibration;
++};
++
+ struct Session {
++    std::unique_ptr<NeutralSource> neutral;
+     bool product_defaults = false;
+     double pair_spacing = 0;
+@@ -375,5 +384,5 @@
+     Json methods = Json::array();
+     for (const char* m : {"hello", "ping", "shutdown", "params_schema", "print_lut_catalog", "memory_report",
+-                          "probe", "thumbnail", "lenses", "scene_layers", "open", "redecode", "close", "set_params", "get_params", "solve", "render",
++                          "probe", "thumbnail", "lenses", "scene_layers", "open", "redecode", "close", "set_params", "get_params", "solve", "render", "neutral_pick",
+                           "scene_latitude", "overscan_geometry", "preview_stock_lut", "cancel", "progress",
+                           "export_image", "export_cube", "export_di", "write_image"})
+@@ -914,4 +923,68 @@
+ }
+ 
++// Read a neutral from the calibrated pre-film RAW, in the same orientation and
++// at the same resolution as the sampling preview returned to the browser.
++Json m_neutral_pick(const Request& q, std::vector<uint8_t>& payload) {
++    auto session = find_session(q.params);
++    if (q.params.at("release").as_bool(false)) {
++        session->neutral.reset();
++        return Json::object();
++    }
++    if (!session->neutral) {
++        spk::io::DecodedRaw decoded;
++        std::string error;
++        if (!spk::io::decode_raw_compatible(utf8_path(session->path), decoded, error))
++            throw HostError{"decode_failed", error};
++        auto source = std::make_unique<NeutralSource>();
++        source->calibration = decoded.metadata;
++        const double scale = std::min(1.0, 1600.0 / std::max(decoded.width, decoded.height));
++        const int w = source->width = std::max(1, int(std::lround(decoded.width * scale)));
++        const int h = source->height = std::max(1, int(std::lround(decoded.height * scale)));
++        source->rgb.resize(size_t(w) * h * 3);
++        for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
++            const uint32_t left = uint64_t(x) * decoded.width / w, right = uint64_t(x + 1) * decoded.width / w;
++            const uint32_t top = uint64_t(y) * decoded.height / h, bottom = uint64_t(y + 1) * decoded.height / h;
++            double sum[3] = {};
++            for (uint32_t sy = top; sy < bottom; ++sy) for (uint32_t sx = left; sx < right; ++sx) {
++                const size_t i = (size_t(sy) * decoded.width + sx) * 3;
++                for (int c = 0; c < 3; ++c) sum[c] += decoded.rgb[i + c];
++            }
++            for (int c = 0; c < 3; ++c)
++                source->rgb[(size_t(y) * w + x) * 3 + c] = float(sum[c] / (double(right - left) * (bottom - top)));
++        }
++        session->neutral = std::move(source);
++    }
++    const auto& src = *session->neutral;
++    Json result = Json::object();
++    if (!q.params.has("x") && !q.params.has("y")) {
++        prophoto_preview(src.rgb, payload);
++        Json image = Json::object();
++        image.set("width", number(src.width));
++        image.set("height", number(src.height));
++        image.set("row_bytes", number(src.width * 4));
++        image.set("format", str("rgba8"));
++        image.set("color_space", str("sRGB"));
++        result.set("image", std::move(image));
++        return result;
++    }
++    const double nx = q.params.at("x").as_double(-1), ny = q.params.at("y").as_double(-1);
++    if (!(nx >= 0 && nx <= 1 && ny >= 0 && ny <= 1)) throw HostError{"bad_request", "Expected a point on the RAW preview"};
++    const int cx = std::min(src.width - 1, int(nx * src.width)), cy = std::min(src.height - 1, int(ny * src.height));
++    std::array<double, 3> sum{};
++    int count = 0;
++    for (int y = std::max(0, cy - 3); y <= std::min(src.height - 1, cy + 3); ++y)
++        for (int x = std::max(0, cx - 3); x <= std::min(src.width - 1, cx + 3); ++x) {
++            for (int c = 0; c < 3; ++c) sum[c] += src.rgb[(size_t(y) * src.width + x) * 3 + c];
++            ++count;
++        }
++    for (double& v : sum) v /= count;
++    std::string error;
++    double temperature, tint;
++    if (!neutral_temperature_tint(src.calibration, sum, temperature, tint, error)) throw HostError{"bad_request", error};
++    result.set("temperature", number(temperature));
++    result.set("tint", number(tint));
++    return result;
++}
++
+ Json m_solve(const Request& q) {
+     auto s = find_session(q.params);
+@@ -1223,4 +1296,5 @@
+     else if (m == "set_params") result = m_set_params(q);
+     else if (m == "get_params") result = m_get_params(q);
++    else if (m == "neutral_pick") result = m_neutral_pick(q, payload);
+     else if (m == "solve") result = m_solve(q);
+     else if (m == "render") result = m_render(q, payload);
+--- a/engine/host/image_io.hpp
++++ b/engine/host/image_io.hpp
+@@ -25,2 +25,4 @@
+ #include <vector>
++
++namespace spk::io { struct RawMetadata; }
+ 
+@@ -74,3 +76,3 @@
+ bool decode_linear_prophoto(const std::filesystem::path& path, const DecodeOptions& options,
+-                            FloatImage& out, Probe& probe, std::string& error);
++                            FloatImage& out, Probe& probe, std::string& error, spk::io::RawMetadata* calibration = nullptr);
+ 
+--- a/engine/host/image_io.cpp
++++ b/engine/host/image_io.cpp
+@@ -782,3 +782,3 @@
+ bool decode_linear_prophoto(const fs::path& path, const DecodeOptions& options, FloatImage& out,
+-                            Probe& probe, std::string& error) {
++                            Probe& probe, std::string& error, spk::io::RawMetadata* calibration) {
+     if (!probe_file(path, probe, error)) return false;
+@@ -811,2 +811,3 @@
+         out.rgb = std::move(decoded.rgb);   // LibRaw already applied the flip
++        if (calibration) *calibration = decoded.metadata;
+         if (options.source_reference) {
+@@ -814,2 +815,3 @@
+             if (gain != 1) for (float& pixel : out.rgb) pixel *= gain;
++            if (calibration) calibration->white_balance_exposure_restore *= gain;
+         }
+--- a/engine/host/main.cpp
++++ b/engine/host/main.cpp
+@@ -147,2 +147,3 @@
+     std::unique_ptr<NeutralSource> neutral;
++    DecodeOptions neutral_decode;
+     bool product_defaults = false;
+@@ -956,2 +957,3 @@
+     s->pair_layers = std::move(layers);
++    s->neutral_decode = options;
+     s->path = path_utf8(path);
+@@ -999,2 +1001,4 @@
+     }
++    s->neutral_decode = options;
++    s->neutral.reset();
+     spk_session_release(old);
+@@ -1102,8 +1106,9 @@
+     if (!session->neutral) {
+-        spk::io::DecodedRaw decoded;
++        FloatImage decoded;
++        Probe probe;
+         std::string error;
+-        if (!spk::io::decode_raw_compatible(utf8_path(session->path), decoded, error))
++        auto source = std::make_unique<NeutralSource>();
++        if (!decode_linear_prophoto(utf8_path(session->path), session->neutral_decode, decoded, probe, error, &source->calibration))
+             throw HostError{"decode_failed", error};
+-        auto source = std::make_unique<NeutralSource>();
+-        source->calibration = decoded.metadata;
++        if (probe.kind != FileKind::Raw) throw HostError{"bad_request","Neutral RAW sampling requires a RAW photograph"};
+         const double scale = std::min(1.0, 1600.0 / std::max(decoded.width, decoded.height));
+@@ -1149,2 +1154,3 @@
+     for (double& v : sum) v /= count;
++    if (sum[1] <= .002) throw HostError{"bad_request","Choose a brighter neutral RAW patch"};
+     std::string error;

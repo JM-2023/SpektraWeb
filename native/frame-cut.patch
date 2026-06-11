@@ -1,0 +1,141 @@
+--- a/engine/host/main.cpp
++++ b/engine/host/main.cpp
+@@ -133,6 +133,7 @@
+ // --- state ---------------------------------------------------------------------
+ 
+ struct Session {
++    bool product_defaults = false;
+     std::string id;
+     spk_session* handle = nullptr;
+     std::string path;
+@@ -471,12 +472,35 @@
+     // A half-frame pair (SpektraLab 2's `PairDevelop`): the second picture, laid beside this one on one
+     // piece of 135 film (two 18 x 24 frames and the 1 mm between them). Empty: no pair.
+     std::string pair_second;
++    double vertical = 0, horizontal = 0;
++    double first_ev = 0, second_ev = 0, spacing_mm = 1;
++    std::string first_meter, second_meter;
++    DecodeOptions second_decode;
+     bool pair_swap = false;   // the second picture first along the film
+     // A double exposure (SpektraLab 2's `DoubleDevelop`, RFC-048): a second picture's light added over the
+     // whole frame. `double_balance` is its share of the light (Balance, 0.1-0.9). Empty: none.
+     std::string double_second;
+     double double_balance = 0.5;
+ };
++
++#include "frame-geometry.hpp"
++
++static double hole_gain(const FloatImage& frame, const std::string& method, double ev) {
++    if (method.empty()) return std::exp2(ev);
++    Json params = Json::object();
++    params.set("auto_exposure_method", str(method));
++    params.set("product_defaults", Json(true));
++    spk_image image{frame.rgb.data(), frame.width, frame.height, 3};
++    char* opened = nullptr;
++    spk_session* meter = spk_open(g.engine, &image, params.dump().c_str(), &opened);
++    if (opened) spk_string_free(opened);
++    if (!meter) throw HostError{"engine_error", spk_last_error(g.engine)};
++    char* answer = nullptr;
++    const spk_status status = spk_solve(meter, "exposure", &answer);
++    spk_session_release(meter);
++    if (status != SPK_OK) { if (answer) spk_string_free(answer); engine_fail(status, "exposure"); }
++    return std::exp2(ev + take_json(answer).path("solved_params.exposure_compensation_ev").as_double(0));
++}
+ 
+ // --- a half-frame pair's piece ---------------------------------------------------------
+ namespace pairing {
+@@ -511,7 +535,7 @@
+ }
+ // Both frames at one height, each at its own exposure: scaled so both meter alike (the geometric mean of the
+ // two), which the engine's meter then reads as one roll. The 1 mm between the frames is unexposed film.
+-FloatImage piece(FloatImage a, FloatImage b) {
++FloatImage piece(FloatImage a, FloatImage b, const HostDecode& options) {
+     a = half_cut(a);
+     b = half_cut(b);
+     const uint32_t h = std::min(a.height, b.height), w = uint32_t(std::lround(double(h) * 18.0 / 24.0));
+@@ -525,9 +549,12 @@
+     };
+     fit(a);
+     fit(b);
+-    const double la = log_average(a), lb = log_average(b), common = std::sqrt(la * lb);
+-    const float ka = float(common / std::max(la, 1e-9)), kb = float(common / std::max(lb, 1e-9));
+-    const uint32_t gap = std::max<uint32_t>(1, uint32_t(std::lround(double(h) / 24.0)));
++    const double gain_a = hole_gain(a, options.first_meter, options.first_ev);
++    const double gain_b = hole_gain(b, options.second_meter, options.second_ev);
++    if (options.pair_swap) std::swap(a, b);
++    const float ka = float(options.pair_swap ? gain_b : gain_a), kb = float(options.pair_swap ? gain_a : gain_b);
++    const uint32_t advance = uint32_t(std::lround(double(w) * (18 + options.spacing_mm) / 18));
++    const uint32_t gap = advance - w;
+     FloatImage out;
+     out.width = 2 * w + gap;
+     out.height = h;
+@@ -609,12 +636,25 @@
+             if (!pr.is_object()) throw HostError{"bad_request", "decode.pair must be an object"};
+             options.pair_second = require_string(pr, "second");
+             options.pair_swap = pr.at("swap").as_bool(false);
++            options.first_ev = optional_number(pr, "first_ev", 0, -5, 5, "first exposure");
++            options.second_ev = optional_number(pr, "second_ev", 0, -5, 5, "second exposure");
++            options.spacing_mm = optional_number(pr, "spacing_mm", 1, 0.5, 2, "pair spacing");
++            options.first_meter = optional_string(pr, "first_meter", "");
++            options.second_meter = optional_string(pr, "second_meter", "");
++            const Json& wb = pr.at("second_wb");
++            if (wb.is_object()) {
++                options.second_decode.temperature_k = optional_number(wb, "temperature_k", 5500, 2000, 50000, "second white balance");
++                options.second_decode.tint = optional_number(wb, "tint", 0, -150, 150, "second tint");
++            }
+         } else if (kv.first == "double") {
+             const Json& dx = kv.second;
+             if (dx.is_null()) continue;
+             if (!dx.is_object()) throw HostError{"bad_request", "decode.double must be an object"};
+             options.double_second = require_string(dx, "second");
+             options.double_balance = optional_number(dx, "balance", 0.5, 0.1, 0.9, "decode.double.balance");
++        } else if (kv.first == "perspective") {
++            options.vertical = optional_number(kv.second, "vertical", 0, -30, 30, "vertical perspective");
++            options.horizontal = optional_number(kv.second, "horizontal", 0, -30, 30, "horizontal perspective");
+         } else if (kv.first == "cut") {
+             const Json& c = kv.second;
+             if (c.is_null()) continue;
+@@ -690,6 +730,7 @@
+         }
+         d.lens = std::move(lens);
+     }
++    keystone::correct(d.frame, options.vertical, options.horizontal);
+     if (!options.double_second.empty()) {
+         // The double's second exposure, decoded as shot, its light added over this frame (before any gate cut).
+         const fs::path second = utf8_path(options.double_second);
+@@ -712,16 +753,15 @@
+         const fs::path second = utf8_path(options.pair_second);
+         std::error_code ec2;
+         if (!fs::exists(second, ec2)) throw HostError{"not_found", "the pair's second picture is not there: " + options.pair_second};
+-        DecodeOptions plain;
++        DecodeOptions plain = options.second_decode;
+         plain.raw_mode = options.raw_mode;
+         FloatImage b;
+         Probe pb;
+         if (!decode_linear_prophoto(second, plain, b, pb, error)) throw HostError{"decode_failed", "the pair's second picture: " + error};
+-        d.frame = options.pair_swap ? pairing::piece(std::move(b), std::move(d.frame))
+-                                    : pairing::piece(std::move(d.frame), std::move(b));
++        d.frame = pairing::piece(std::move(d.frame), std::move(b), options);
+         Json pair = Json::object();
+         pair.set("second", str(options.pair_second));
+-        pair.set("frame_width", number(double((d.frame.width - 1) / 2)));
++        pair.set("frame_width", number(std::round(double(d.frame.height) * 18.0 / 24.0)));
+         d.pair = std::move(pair);
+     } else if (options.cut_aspect >= 1) {
+         // The largest cut of the gate's shape about the middle, landscape or portrait as the picture is.
+@@ -794,6 +834,7 @@
+ 
+     auto s = std::make_shared<Session>();
+     s->handle = handle;
++    s->product_defaults = params.at("product_defaults").as_bool(false);
+     s->path = path_utf8(path);
+     s->width = d.frame.width;
+     s->height = d.frame.height;
+@@ -821,6 +862,7 @@
+     const spk_status st = spk_get_params(s->handle, &current);
+     if (st != SPK_OK) engine_fail(st, "get_params");
+     Json params = take_json(current);
++    if (s->product_defaults) params.set("product_defaults", Json(true));
+     Json opened;
+     double open_ms = 0;
+     spk_session* handle = engine_open(d.frame, params.dump(), opened, open_ms);

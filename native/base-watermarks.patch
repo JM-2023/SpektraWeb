@@ -1,0 +1,61 @@
+--- a/engine/host/main.cpp
++++ b/engine/host/main.cpp
+@@ -37,2 +37,3 @@
+ #include "json.hpp"
++#include "stb_image.h"
+ #include "output.hpp"
+@@ -142,2 +143,4 @@
+     Json pair_layers = Json::object();
++    bool marked = false, mark_auto = false;
++    double mark_user_ev = 0, mark_ev = 0;
+     std::string id;
+@@ -481,2 +484,3 @@
+     bool pair_layout = false, pair_turned = false, double_layout = false;
++    Json base_marks;
+     bool lens_correction = false;
+@@ -525,2 +529,3 @@
+ 
++#include "base-watermarks.hpp"
+ #include "pair-placement.hpp"
+@@ -668,2 +673,3 @@
+     for (const auto& kv : decode.fields()) {
++        if (kv.first == "base_marks") { options.base_marks=kv.second; continue; }
+         if (kv.first == "raw_mode") continue;
+@@ -918,3 +924,5 @@
+     std::string delta;
+-    const Json& params = q.params.at("params");
++    Json params = q.params.at("params");
++    const auto marks = base_marks::draw(d.frame, options.base_marks);
++    if (marks) marks->apply(params);
+     Json layers = Json::object();
+@@ -927,2 +935,3 @@
+     s->handle = handle;
++    if (marks) { s->marked=true; s->mark_auto=marks->automatic; s->mark_ev=marks->total_ev; s->mark_user_ev=marks->user_ev; }
+     s->product_defaults = params.at("product_defaults").as_bool(false);
+@@ -959,2 +968,5 @@
+     Json params = take_json(current);
++    if(s->marked) { params.set("auto_exposure", Json(s->mark_auto)); params.set("exposure_compensation_ev", number(s->mark_user_ev)); }
++    const auto marks = base_marks::draw(d.frame, options.base_marks);
++    if (marks) marks->apply(params);
+     if (s->product_defaults) params.set("product_defaults", Json(true));
+@@ -970,2 +982,4 @@
+     spk_session_release(old);
++    s->marked=marks.has_value();
++    if (marks) { s->mark_auto=marks->automatic; s->mark_ev=marks->total_ev; s->mark_user_ev=marks->user_ev; }
+     s->pair_spacing = options.pair_second.empty() ? 0 : options.spacing_mm;
+@@ -1001,3 +1015,6 @@
+     Json layers = s->pair_layers;
+-    const Json engine_delta = pair_prints::unpack(delta, layers);
++    Json engine_delta = pair_prints::unpack(delta, layers);
++    if (s->marked && (engine_delta.has("auto_exposure") || engine_delta.has("exposure_compensation_ev"))) {
++        engine_delta.set("auto_exposure", Json(false)); engine_delta.set("exposure_compensation_ev", number(s->mark_ev));
++    }
+     const spk_status st = spk_set_params(s->handle, engine_delta.dump().c_str(), &reply);
+--- a/engine/host/main.cpp
++++ b/engine/host/main.cpp
+@@ -1401,3 +1401,4 @@
+     }
+-    auto sample = [&](size_t i) { return converted.empty() ? wire_sample(i) : converted[i]; };
++    const auto mark=finished_marks::read(q.params.at("watermark_patch"),space,w,h);
++    auto sample = [&](size_t i) { return mark.blend(i,w,converted.empty() ? wire_sample(i) : converted[i]); };
+     bool ok;
